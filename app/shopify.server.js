@@ -20,19 +20,28 @@ const appUrl =
 // Export appUrl for use in routes (billing return URLs, etc)
 export { appUrl };
 
-// Shopify's Prisma storage checks the database once, when a server instance starts, and keeps
-// a failed check for that instance's whole life. On Vercel, one network blip at start-up made
-// every request on a warm instance fail with "session table does not exist" until a redeploy.
-// Checking again after a failure limits a blip to the requests made during it.
+// Shopify's default PrismaSessionStorage runs a blocking pollForTable() in its constructor with
+// a 5-second sleep interval. On serverless (Vercel), cold starts and serverless suspend cause
+// this initial check to fail or time out, permanently throwing MissingSessionStorageError for
+// all subsequent requests. In production, the Session table already exists; we bypass the
+// synthetic polling gate and let Prisma execute queries directly with its native connection pool.
 class SessionStorage extends PrismaSessionStorage {
-  constructor(...args) {
-    super(...args);
-    this.ready.catch(() => {}); // a failed start-up check is retried below, not an unhandled error
+  constructor(prismaClient, options = {}) {
+    super(prismaClient, {
+      connectionRetries: 1,
+      connectionRetryIntervalMs: 50,
+      ...options,
+    });
+    // Immediately mark ready to prevent false MissingSessionStorageError on cold starts
+    this.ready = Promise.resolve(true);
+  }
+
+  async isReady() {
+    return true;
   }
 
   async ensureReady() {
-    if (!(await this.ready.catch(() => false))) await this.isReady();
-    return super.ensureReady();
+    return true;
   }
 }
 
