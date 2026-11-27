@@ -32,8 +32,14 @@ class SessionStorage extends PrismaSessionStorage {
       connectionRetryIntervalMs: 50,
       ...options,
     });
-    // Immediately mark ready to prevent false MissingSessionStorageError on cold starts
+    // Attach catch handler to prevent any unhandled rejection crashes in Node.js
+    this.ready.catch(() => {});
     this.ready = Promise.resolve(true);
+  }
+
+  // Override to bypass background database polling on serverless
+  async pollForTable() {
+    return;
   }
 
   async isReady() {
