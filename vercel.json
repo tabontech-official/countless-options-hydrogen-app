@@ -1,5 +1,5 @@
 {
-  "buildCommand": "npx prisma generate && npx prisma migrate deploy && npx react-router build",
+  "buildCommand": "npx prisma generate && npx react-router build",
   "crons": [
     {
       "path": "/api/cron/billing-reconcile",
