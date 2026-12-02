@@ -3,6 +3,7 @@ import { forgetPlan, getEntitledProductIds, productLimit, productsWithOptions } 
 import { METAFIELD_TYPES, appliesTo, hasPrices, mergeFields, rulesOf, rulesSearch } from "./options";
 
 export const BLOCK_HANDLE = "product_options";
+export const EMBED_HANDLE = "product_options_embed";
 
 // Shopify can answer with status 200, `errors` and no `data`. A throttled query is tried again after a
 // pause; anything else throws the reason here, so the caller doesn't fail later on undefined.
@@ -483,7 +484,19 @@ export async function getProducts(admin, ids) {
     .map((p) => ({ id: p.id, title: p.title, image: p.featuredMedia?.preview?.image?.url ?? null }));
 }
 
-// Whether the published theme's default product template contains our app block.
+function isEmbedEnabledInSettings(content, handle) {
+  try {
+    // Shopify starts settings_data.json with a /* … */ comment.
+    const settings = JSON.parse(content.replace(/^\s*\/\*[\s\S]*?\*\//, ""));
+    const blocks = Object.values(settings.current?.blocks ?? {});
+    return blocks.some((b) => String(b.type).includes(`/blocks/${handle}/`) && !b.disabled);
+  } catch {
+    return false;
+  }
+}
+
+// Whether the published theme has either the Product options app block in its default product
+// template or the Manual placement app embed switched on (for legacy themes and custom forms).
 // ponytail: checks templates/product.json only; alternate product templates aren't scanned.
 export async function isBlockInTheme(admin) {
   try {
@@ -493,15 +506,18 @@ export async function isBlockInTheme(admin) {
       query ProductTemplate {
         themes(first: 1, roles: [MAIN]) {
           nodes {
-            files(filenames: ["templates/product.json"], first: 1) {
-              nodes { body { ... on OnlineStoreThemeFileBodyText { content } } }
+            files(filenames: ["templates/product.json", "config/settings_data.json"], first: 2) {
+              nodes { filename body { ... on OnlineStoreThemeFileBodyText { content } } }
             }
           }
         }
       }`,
     );
-    const content = data.themes.nodes[0]?.files.nodes[0]?.body?.content ?? "";
-    return content.includes(`/blocks/${BLOCK_HANDLE}/`);
+    const files = data.themes.nodes[0]?.files.nodes ?? [];
+    const template = files.find((f) => f.filename === "templates/product.json")?.body?.content ?? "";
+    if (template.includes(`/blocks/${BLOCK_HANDLE}/`)) return true;
+    const settings = files.find((f) => f.filename === "config/settings_data.json")?.body?.content ?? "";
+    return isEmbedEnabledInSettings(settings, EMBED_HANDLE);
   } catch (error) {
     console.error("Theme check failed", error);
     return false;
@@ -522,6 +538,10 @@ export async function countProducts(admin) {
 export const uploadLinksUrl = (shop) =>
   `https://${shop}/admin/themes/current/editor?context=apps&activateAppId=${process.env.SHOPIFY_API_KEY}/upload_links`;
 
+// Opens the theme editor's App embeds with "Product options (Manual)" ready to switch on.
+export const manualEmbedUrl = (shop) =>
+  `https://${shop}/admin/themes/current/editor?context=apps&activateAppId=${process.env.SHOPIFY_API_KEY}/${EMBED_HANDLE}`;
+
 // Whether the live theme has the "Upload links" embed switched on (settings_data.json lists
 // enabled app embeds under current.blocks).
 export async function uploadLinksEnabled(admin) {
@@ -535,14 +555,7 @@ export async function uploadLinksEnabled(admin) {
     }`,
   );
   const content = data?.themes.nodes[0]?.files.nodes[0]?.body?.content ?? "";
-  try {
-    // Shopify starts the file with a /* … */ comment.
-    const settings = JSON.parse(content.replace(/^\s*\/\*[\s\S]*?\*\//, ""));
-    const blocks = Object.values(settings.current?.blocks ?? {});
-    return blocks.some((b) => String(b.type).includes("/blocks/upload_links/") && !b.disabled);
-  } catch {
-    return false;
-  }
+  return isEmbedEnabledInSettings(content, "upload_links");
 }
 
 // The app's App Store listing (set APP_STORE_URL once it's live); until then, a Shopify App Store

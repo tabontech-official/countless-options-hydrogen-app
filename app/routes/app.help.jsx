@@ -1,13 +1,16 @@
+import { useEffect, useRef, useState } from "react";
 import { Link, useLoaderData } from "react-router";
+import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { FIELD_TYPES, FREE_PRODUCT_LIMIT, MAX_UPLOAD_BYTES } from "../options";
-import { themeEditorUrl } from "../options.server";
+import { manualEmbedUrl, themeEditorUrl } from "../options.server";
 
 export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   return {
     themeEditorUrl: themeEditorUrl(session.shop),
+    manualEmbedUrl: manualEmbedUrl(session.shop),
     // Optional: set SUPPORT_EMAIL in .env to show the contact section.
     // eslint-disable-next-line no-undef
     supportEmail: process.env.SUPPORT_EMAIL || null,
@@ -16,10 +19,12 @@ export const loader = async ({ request }) => {
 
 const MB = MAX_UPLOAD_BYTES / 1024 / 1024;
 const typeNames = Object.values(FIELD_TYPES).map((t) => t.label);
+const MANUAL_SNIPPET = '<div id="countless-options"></div>';
 
 // Short, always-visible guides, one section per group. Each describes what the app does
 // today, so keep them in step with the code. `steps` are numbered, `list` is bulleted,
-// `tip` is a tinted line, `action` a link (`theme` opens the theme editor).
+// `snippet` is a copyable code block, `tip` is a tinted line, `action` a link
+// (`theme` opens the product app block editor, `embed` opens App embeds).
 const GUIDES = [
   {
     title: "Getting started",
@@ -38,6 +43,7 @@ const GUIDES = [
         title: "Show options on your store",
         text: "Add the Product options block to your product page once. Every option set uses it.",
         steps: ["Click Open theme editor. The block is added to your product page.", "Move it above Add to cart and click Save."],
+        tip: "Using a legacy theme, or a theme whose product form is inside a single block? Use Manual installation below instead.",
         action: { label: "Open theme editor", theme: true },
       },
       {
@@ -59,6 +65,25 @@ const GUIDES = [
         list: [`Free: options on up to ${FREE_PRODUCT_LIMIT} products.`, "Unlimited: options on every product."],
         tip: "On Free, a save that would go past the limit asks you to upgrade, and products added later past it don’t get options. Upgrade and every product your option sets cover gets them. Moving back to Free never removes options.",
         action: { label: "See plans", to: "/app/plans" },
+      },
+    ],
+  },
+  {
+    title: "Manual installation",
+    intro: "For legacy themes or custom product forms where the app block can't sit above Add to cart.",
+    articles: [
+      {
+        title: "Place options manually with an HTML snippet",
+        text: "Works on both legacy (vintage) themes and Online Store 2.0 themes. Enable the Product options (Manual) app embed, then add this HTML snippet anywhere on your product page — including inside your product form right above the Add to cart button.",
+        snippet: MANUAL_SNIPPET,
+        steps: [
+          "Click Open App embeds below, turn on Product options (Manual), and click Save.",
+          "In Shopify admin, go to Online Store → Themes → ⋯ → Edit code.",
+          "Open the Liquid file containing your product form (commonly sections/main-product.liquid, snippets/buy-buttons.liquid, or sections/product-template.liquid).",
+          "Paste the snippet above right before your Add to cart button inside the product form, then click Save.",
+        ],
+        tip: "If both the manual snippet and the Product options app block are present on the same product page, manual placement automatically takes priority so options are never rendered twice.",
+        action: { label: "Open App embeds", embed: true },
       },
     ],
   },
@@ -117,8 +142,8 @@ const GUIDES = [
         list: [
           "The option set is Active.",
           "The product is picked in the set, or matches its conditions.",
-          "The Product options block is on your product template, and the theme is saved.",
-          "Reinstalled the app? Remove the block and add it again.",
+          "Either the Product options block is on your product template, or Product options (Manual) is turned on in App embeds with the <div id=\"countless-options\"></div> snippet in your product template, and the theme is saved.",
+          "Reinstalled the app? Remove the block (or toggle the app embed off and back on) and save again.",
         ],
         action: { label: "Open theme editor", theme: true },
       },
@@ -139,7 +164,7 @@ const GUIDES = [
 ];
 
 export default function Help() {
-  const { themeEditorUrl, supportEmail } = useLoaderData();
+  const { themeEditorUrl, manualEmbedUrl, supportEmail } = useLoaderData();
 
   return (
     <s-page heading="Help" inlineSize="large">
@@ -152,7 +177,12 @@ export default function Help() {
             </div>
             <div className="co-glass co-guides">
               {group.articles.map((a) => (
-                <Article key={a.title} article={a} themeEditorUrl={themeEditorUrl} />
+                <Article
+                  key={a.title}
+                  article={a}
+                  themeEditorUrl={themeEditorUrl}
+                  manualEmbedUrl={manualEmbedUrl}
+                />
               ))}
             </div>
           </section>
@@ -187,11 +217,47 @@ export default function Help() {
   );
 }
 
-function Article({ article: a, themeEditorUrl }) {
+function CopySnippet({ code }) {
+  const shopify = useAppBridge();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef(null);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      const area = Object.assign(document.createElement("textarea"), { value: code });
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    setCopied(true);
+    shopify.toast.show("HTML snippet copied");
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="co-snippet">
+      <code>{code}</code>
+      <button type="button" className="co-btn co-btn--glass co-btn--small" onClick={copy}>
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </div>
+  );
+}
+
+function Article({ article: a, themeEditorUrl, manualEmbedUrl }) {
   return (
     <article className="co-guide">
       <h3>{a.title}</h3>
       {a.text && <p>{a.text}</p>}
+      {a.snippet && <CopySnippet code={a.snippet} />}
       {a.steps && (
         <ol>
           {a.steps.map((s) => (
@@ -208,8 +274,13 @@ function Article({ article: a, themeEditorUrl }) {
       )}
       {a.tip && <p className="co-guide__tip">{a.tip}</p>}
       {a.action &&
-        (a.action.theme ? (
-          <a className="co-link" href={themeEditorUrl} target="_blank" rel="noreferrer">
+        (a.action.theme || a.action.embed ? (
+          <a
+            className="co-link"
+            href={a.action.embed ? manualEmbedUrl : themeEditorUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
             {a.action.label}
           </a>
         ) : (

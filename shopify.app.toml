@@ -5,55 +5,39 @@ name = "Countless Options"
 application_url = "https://countless-options-hydrogen-app.vercel.app"
 embedded = true
 
-[access_scopes]
-# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-# write_files + write_app_proxy: customers' "File upload" answers go to the shop's Files (app/routes/proxy.upload.jsx).
-# read_markets: the Catalog condition groups catalogs by kind (region, retail, company location), as Shopify's admin does.
-scopes = "write_products,read_themes,write_cart_transforms,write_publications,write_files,write_app_proxy,read_markets,read_metaobjects,read_metaobject_definitions"
-
-# Storefront path /apps/countless-options/* reaches this app's /proxy/* routes.
-# Merchants can rename it per store in Settings > Apps; product-options-upload.js assumes this default.
-[app_proxy]
-url = "/proxy"
-prefix = "apps"
-subpath = "countless-options"
-
-# Merged fields of every active option set on the product, written by app/options.server.js
-# and rendered by the theme block. Prisma holds the source of truth.
-[product.metafields.app.options]
-type = "json"
-name = "Product options"
-access.storefront = "public_read"
+[build]
+automatically_update_urls_on_dev = true
 
 [webhooks]
 api_version = "2026-10"
 
   [[webhooks.subscriptions]]
-  uri = "/webhooks/app/uninstalled"
-  topics = [ "app/uninstalled" ]
+  uri = "/webhooks/products/update"
+  topics = [ "products/create", "products/update" ]
 
   [[webhooks.subscriptions]]
   uri = "/webhooks/app/scopes_update"
   topics = [ "app/scopes_update" ]
 
   [[webhooks.subscriptions]]
-  uri = "/webhooks/products/delete"
-  topics = [ "products/delete" ]
-
-  # A product whose tags, vendor or type change may start or stop matching an option set's conditions.
-  [[webhooks.subscriptions]]
-  uri = "/webhooks/products/update"
-  topics = [ "products/create", "products/update" ]
-
-  # Products added to or removed from a collection may start or stop matching a Collection condition.
-  [[webhooks.subscriptions]]
   uri = "/webhooks/collections/update"
   topics = [ "collections/update" ]
 
-  # Mandatory for public apps.
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/app/uninstalled"
+  topics = [ "app/uninstalled" ]
+
   [[webhooks.subscriptions]]
   uri = "/webhooks/compliance"
   compliance_topics = [ "customers/data_request", "customers/redact", "shop/redact" ]
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/products/delete"
+  topics = [ "products/delete" ]
+
+[access_scopes]
+# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "read_markets,read_metaobject_definitions,read_metaobjects,read_themes,write_app_proxy,write_cart_transforms,write_files,write_products,write_publications"
 
 [auth]
 redirect_urls = [
@@ -62,5 +46,14 @@ redirect_urls = [
   "https://countless-options-hydrogen-app.vercel.app/api/auth/callback"
 ]
 
-[build]
-automatically_update_urls_on_dev = true
+[app_proxy]
+url = "https://countless-options-hydrogen-app.vercel.app/proxy"
+subpath = "countless-options"
+prefix = "apps"
+
+[product.metafields.app.options]
+type = "json"
+name = "Product options"
+
+  [product.metafields.app.options.access]
+  storefront = "public_read"

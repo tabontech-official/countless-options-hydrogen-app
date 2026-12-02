@@ -849,3 +849,44 @@ test("Scenario T: Distinguishes valid null subscription from failed query withou
     /Partner API HTTP 401: Unauthorized/,
   );
 });
+
+test("isBlockInTheme detects either the Product options app block or the enabled Manual placement app embed", async () => {
+  const { isBlockInTheme, manualEmbedUrl } = await import("./options.server.js");
+  const adminWith = (nodes) => ({
+    graphql: async () => ({
+      json: async () => ({ data: { themes: { nodes: [{ files: { nodes } }] } } }),
+    }),
+  });
+
+  // OS 2.0 theme with App Block in templates/product.json
+  assert.equal(
+    await isBlockInTheme(
+      adminWith([{ filename: "templates/product.json", body: { content: '{"type":"shopify://apps/co/blocks/product_options/abc"}' } }]),
+    ),
+    true,
+  );
+
+  // Legacy theme (no product.json) with Manual placement App Embed enabled in settings_data.json
+  const enabledSettings = `/* comment */ ${JSON.stringify({
+    current: { blocks: { 1: { type: "shopify://apps/co/blocks/product_options_embed/abc", disabled: false } } },
+  })}`;
+  assert.equal(
+    await isBlockInTheme(adminWith([{ filename: "config/settings_data.json", body: { content: enabledSettings } }])),
+    true,
+  );
+
+  // Manual placement App Embed present but disabled
+  const disabledSettings = JSON.stringify({
+    current: { blocks: { 1: { type: "shopify://apps/co/blocks/product_options_embed/abc", disabled: true } } },
+  });
+  assert.equal(
+    await isBlockInTheme(adminWith([{ filename: "config/settings_data.json", body: { content: disabledSettings } }])),
+    false,
+  );
+
+  // Neither block nor embed installed
+  assert.equal(await isBlockInTheme(adminWith([])), false);
+
+  // Deep link targets the product_options_embed app embed
+  assert.match(manualEmbedUrl("demo.myshopify.com"), /editor\?context=apps&activateAppId=.*\/product_options_embed$/);
+});

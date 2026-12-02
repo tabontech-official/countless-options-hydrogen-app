@@ -179,9 +179,9 @@ test("file uploads: allowed types, saved like text, charged once when uploaded",
   assert.equal(uploadMimeType("Brief.DOCX"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
   assert.equal(uploadMimeType("sizes.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   for (const name of ["virus.exe", "page.html", "pdf", "no-extension", "x.constructor", undefined]) assert.equal(uploadMimeType(name), null, name);
-  // The theme block's file picker offers exactly what the server accepts.
-  const block = readFileSync(new URL("../extensions/product-options/blocks/product_options.liquid", import.meta.url), "utf8");
-  assert.ok(block.includes(`accept="${UPLOAD_ACCEPT}"`), "product_options.liquid accept= is out of date");
+  // The shared renderer's file picker offers exactly what the server accepts.
+  const snippet = readFileSync(new URL("../extensions/product-options/snippets/product_options_fields.liquid", import.meta.url), "utf8");
+  assert.ok(snippet.includes(`accept="${UPLOAD_ACCEPT}"`), "product_options_fields.liquid accept= is out of date");
 
   const { errors, data } = validateOptionSet({ name: "Artwork", fields: [field({ id: "u", type: "file", label: "Your artwork", price: "5" })] });
   assert.deepEqual(errors, []);
@@ -324,4 +324,652 @@ test("cleanShopDomain sanitizes handles, URLs, and admin URLs", async () => {
   assert.equal(cleanShopDomain("https://admin.shopify.com/store/testing-mongodb"), "testing-mongodb.myshopify.com");
   assert.equal(cleanShopDomain("https://admin.shopify.com/store/testing-mongodb/apps"), "testing-mongodb.myshopify.com");
   assert.equal(cleanShopDomain(""), "");
+});
+
+test("manual placement extension reuses shared renderer, stays under 10 KB, and is documented in Help", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const block = read("../extensions/product-options/blocks/product_options.liquid");
+  const embed = read("../extensions/product-options/blocks/product_options_embed.liquid");
+  const snippet = read("../extensions/product-options/snippets/product_options_fields.liquid");
+  const script = read("../extensions/product-options/assets/product-options.js");
+  const help = read("./routes/app.help.jsx");
+
+  // Both App Block and App Embed delegate to the same shared renderer snippet.
+  assert.match(block, /render 'product_options_fields'/);
+  assert.match(embed, /render 'product_options_fields'/);
+  assert.ok(snippet.includes("data-po-root"));
+
+  // App Block keeps its existing section target and schema unchanged.
+  assert.match(block, /"target":\s*"section"/);
+  assert.match(block, /"javascript":\s*"product-options\.js"/);
+
+  // App Embed targets body for legacy + OS 2.0 themes and wraps fields in <template data-po-manual>.
+  assert.match(embed, /"target":\s*"body"/);
+  assert.match(embed, /"templates":\s*\["product"\]/);
+  assert.match(embed, /<template data-po-manual>/);
+  assert.match(embed, /product-options-upload\.js/);
+  assert.match(embed, /product-options-links\.js/);
+
+  // Keep product-options.js within Shopify's 10 KB schema script budget.
+  const scriptBytes = new TextEncoder().encode(script).length;
+  assert.ok(scriptBytes <= 10_000, `product-options.js is ${scriptBytes} bytes`);
+
+  // Installation guide documents Manual installation with the exact copyable snippet.
+  assert.ok(help.includes("Manual installation"));
+  assert.ok(help.includes('<div id="countless-options"></div>'));
+});
+
+// Minimal DOM harness to run extensions/product-options/assets/product-options.js end-to-end in node:vm.
+function createMockDom() {
+  const toCamel = (k) => k.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  const toKebab = (k) => k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+
+  class MockClassList {
+    constructor(node) {
+      this._node = node;
+      this._set = new Set();
+    }
+    _syncFromAttr(val) {
+      this._set = new Set(String(val || "").split(/\s+/).filter(Boolean));
+    }
+    add(...cls) {
+      cls.forEach((c) => this._set.add(c));
+    }
+    remove(...cls) {
+      cls.forEach((c) => this._set.delete(c));
+    }
+    toggle(c, force) {
+      const on = force === undefined ? !this._set.has(c) : Boolean(force);
+      on ? this._set.add(c) : this._set.delete(c);
+      return on;
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+  }
+
+  class MockEvent {
+    constructor(type, { bubbles = false } = {}) {
+      this.type = type;
+      this.bubbles = bubbles;
+      this.defaultPrevented = false;
+      this._stopped = false;
+      this.target = null;
+    }
+    preventDefault() {
+      this.defaultPrevented = true;
+    }
+    stopImmediatePropagation() {
+      this._stopped = true;
+    }
+  }
+
+  function matchSingle(node, sel) {
+    sel = sel.trim();
+    if (!sel || node.nodeType !== 1) return false;
+    // Tag prefix
+    const tagMatch = sel.match(/^[a-zA-Z0-9_-]+/);
+    if (tagMatch) {
+      if (node.tagName !== tagMatch[0].toUpperCase()) return false;
+      sel = sel.slice(tagMatch[0].length);
+    }
+    while (sel.length) {
+      if (sel[0] === ".") {
+        const m = sel.match(/^\.([a-zA-Z0-9_-]+)/);
+        if (!m || !node.classList.contains(m[1])) return false;
+        sel = sel.slice(m[0].length);
+      } else if (sel[0] === "#") {
+        const m = sel.match(/^#([a-zA-Z0-9_-]+)/);
+        if (!m || node.id !== m[1]) return false;
+        sel = sel.slice(m[0].length);
+      } else if (sel[0] === "[") {
+        const m = sel.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?=)(?:"([^"]*)"|([^\]]+)))?\]/);
+        if (!m) return false;
+        const [, attr, op, quoted, bare] = m;
+        const expected = quoted ?? bare;
+        const val = node.getAttribute(attr);
+        if (!op) {
+          if (val === null) return false;
+        } else if (op === "=") {
+          if (val !== expected) return false;
+        } else if (op === "*=") {
+          if (val === null || !val.includes(expected)) return false;
+        }
+        sel = sel.slice(m[0].length);
+      } else if (sel.startsWith(":checked")) {
+        if (!node.checked) return false;
+        sel = sel.slice(":checked".length);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function matches(node, selector) {
+    return selector.split(",").some((part) => matchSingle(node, part));
+  }
+
+  class MockElement {
+    constructor(tag, doc) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = doc;
+      this.parentElement = null;
+      this.children = [];
+      this.attrs = new Map();
+      this.classList = new MockClassList(this);
+      this.listeners = [];
+      this.hidden = false;
+      this.disabled = false;
+      this.required = false;
+      this.checked = false;
+      this.value = "";
+      this.min = "";
+      this.max = "";
+      this.step = "";
+      this.maxLength = -1;
+      this.textContent = "";
+      this._customValidity = "";
+      this.validityReported = 0;
+      this.dataset = new Proxy(
+        {},
+        {
+          get: (_, prop) => {
+            if (typeof prop !== "string") return undefined;
+            const v = this.getAttribute(`data-${toKebab(prop)}`);
+            return v === null ? undefined : v;
+          },
+          set: (_, prop, val) => {
+            this.setAttribute(`data-${toKebab(prop)}`, String(val));
+            return true;
+          },
+        },
+      );
+      if (this.tagName === "TEMPLATE") {
+        this.content = new MockFragment(doc);
+      }
+    }
+    get id() {
+      return this.getAttribute("id") ?? "";
+    }
+    set id(v) {
+      this.setAttribute("id", v);
+    }
+    get name() {
+      return this.getAttribute("name") ?? "";
+    }
+    set name(v) {
+      this.setAttribute("name", v);
+    }
+    get type() {
+      return this.getAttribute("type") ?? (this.tagName === "INPUT" ? "text" : "");
+    }
+    set type(v) {
+      this.setAttribute("type", v);
+    }
+    get className() {
+      return [...this.classList._set].join(" ");
+    }
+    set className(v) {
+      this.classList._syncFromAttr(v);
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur.parentElement) cur = cur.parentElement;
+      return cur === this.ownerDocument.documentElement;
+    }
+    get selectedOptions() {
+      return this.children.filter((c) => c.tagName === "OPTION" && c.value === this.value);
+    }
+    setAttribute(name, value) {
+      const s = String(value);
+      this.attrs.set(name, s);
+      if (name === "class") this.classList._syncFromAttr(s);
+      if (name === "hidden") this.hidden = true;
+      if (name === "required") this.required = true;
+      if (name === "disabled") this.disabled = true;
+      if (name === "checked") this.checked = true;
+      if (name === "value") this.value = s;
+      if (name === "min") this.min = s;
+      if (name === "max") this.max = s;
+      if (name === "step") this.step = s;
+      if (name === "maxlength") this.maxLength = Number(s);
+    }
+    getAttribute(name) {
+      if (name === "hidden") return this.hidden ? "" : null;
+      return this.attrs.has(name) ? this.attrs.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attrs.delete(name);
+      if (name === "hidden") this.hidden = false;
+      if (name === "required") this.required = false;
+      if (name === "disabled") this.disabled = false;
+    }
+    toggleAttribute(name, force) {
+      const on = force === undefined ? !this.attrs.has(name) : Boolean(force);
+      on ? this.setAttribute(name, "") : this.removeAttribute(name);
+      return on;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n instanceof MockFragment) {
+          this.append(...n.children);
+          n.children = [];
+        } else {
+          if (n.parentElement) n.remove();
+          n.parentElement = this;
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {
+      if (!this.parentElement) return;
+      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      this.parentElement = null;
+    }
+    contains(other) {
+      for (let cur = other; cur; cur = cur.parentElement) {
+        if (cur === this) return true;
+      }
+      return false;
+    }
+    matches(sel) {
+      return matches(this, sel);
+    }
+    closest(sel) {
+      for (let cur = this; cur; cur = cur.parentElement) {
+        if (cur.matches(sel)) return cur;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    setCustomValidity(msg) {
+      this._customValidity = String(msg ?? "");
+    }
+    checkValidity() {
+      if (this.disabled) return true;
+      if (this._customValidity) return false;
+      if (this.required) {
+        if (this.type === "radio") {
+          const scope = this.closest("[data-po-field]") ?? this.ownerDocument.body;
+          return scope.querySelectorAll(`input[type="radio"]`).some((r) => r.name === this.name && r.checked);
+        }
+        if (this.type === "checkbox") return this.checked;
+        return this.value !== "";
+      }
+      return true;
+    }
+    reportValidity() {
+      const ok = this.checkValidity();
+      if (!ok) this.validityReported += 1;
+      return ok;
+    }
+    addEventListener(type, fn, capture = false) {
+      this.listeners.push({ type, fn, capture: Boolean(capture) });
+    }
+    dispatchEvent(event) {
+      event.target = this;
+      const path = [];
+      for (let cur = this; cur; cur = cur.parentElement) path.push(cur);
+      path.push(this.ownerDocument);
+      for (const node of [...path].reverse()) {
+        for (const l of node.listeners) {
+          if (l.type === event.type && l.capture) {
+            l.fn(event);
+            if (event._stopped) return !event.defaultPrevented;
+          }
+        }
+      }
+      for (const node of event.bubbles ? path : [this]) {
+        for (const l of node.listeners) {
+          if (l.type === event.type && !l.capture) {
+            l.fn(event);
+            if (event._stopped) return !event.defaultPrevented;
+          }
+        }
+      }
+      return !event.defaultPrevented;
+    }
+    cloneNode(deep) {
+      const copy = new MockElement(this.tagName, this.ownerDocument);
+      for (const [k, v] of this.attrs) copy.setAttribute(k, v);
+      copy.hidden = this.hidden;
+      copy.disabled = this.disabled;
+      copy.required = this.required;
+      copy.checked = this.checked;
+      copy.value = this.value;
+      copy.textContent = this.textContent;
+      if (deep) {
+        for (const c of this.children) copy.append(c.cloneNode(true));
+      }
+      return copy;
+    }
+  }
+
+  class MockFragment {
+    constructor(doc) {
+      this.ownerDocument = doc;
+      this.children = [];
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        n.parentElement = null;
+        this.children.push(n);
+      }
+    }
+    cloneNode(deep) {
+      const frag = new MockFragment(this.ownerDocument);
+      if (deep) for (const c of this.children) frag.append(c.cloneNode(true));
+      return frag;
+    }
+  }
+
+  const doc = {
+    listeners: [],
+    documentElement: null,
+    body: null,
+    createElement(tag) {
+      return new MockElement(tag, doc);
+    },
+    getElementById(id) {
+      return doc.documentElement.querySelector(`#${id}`);
+    },
+    querySelector(sel) {
+      return doc.documentElement.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return doc.documentElement.querySelectorAll(sel);
+    },
+    addEventListener(type, fn, capture = false) {
+      doc.listeners.push({ type, fn, capture: Boolean(capture) });
+    },
+  };
+  doc.documentElement = new MockElement("html", doc);
+  doc.documentElement.lang = "en-US";
+  doc.body = new MockElement("body", doc);
+  doc.documentElement.append(doc.body);
+
+  const observers = [];
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      observers.push(this);
+    }
+    observe() {}
+  }
+
+  const make = (tag, attrs = {}, children = []) => {
+    const node = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "textContent") node.textContent = v;
+      else if (k === "dataset") for (const [dk, dv] of Object.entries(v)) node.dataset[toCamel(dk)] = dv;
+      else if (v === true) node.setAttribute(k, "");
+      else if (v !== false && v != null) node.setAttribute(k, v);
+    }
+    for (const c of children) node.append(c);
+    return node;
+  };
+
+  return { doc, make, MockEvent, MockMutationObserver, triggerMutations: () => observers.forEach((o) => o.cb([])) };
+}
+
+function buildOptionsRoot(make, { id, source }) {
+  const swatchRed = make("input", { class: "po__sr", type: "radio", id: `${id}-1-1`, name: `${id}-1`, value: "Red", required: true });
+  const swatchGold = make("input", { class: "po__sr", type: "radio", id: `${id}-1-2`, name: `${id}-1`, value: "Gold", "data-po-price": "15", required: true });
+  const swatchField = make("div", { class: "po__field", "data-po-field": true, "data-po-id": "color", "data-po-label": "Color" }, [
+    make("span", { class: "po__picked", "data-po-picked": true }),
+    swatchRed,
+    swatchGold,
+  ]);
+  const noteInput = make("input", { class: "po__input", type: "text", id: `${id}-2`, required: true });
+  const followUp = make(
+    "div",
+    {
+      class: "po__field",
+      "data-po-field": true,
+      "data-po-id": "engraving",
+      "data-po-label": "Engraving",
+      "data-po-price": "10",
+      "data-po-when": "color",
+      "data-po-values": JSON.stringify(["Gold"]),
+      hidden: true,
+    },
+    [noteInput],
+  );
+  const uploadHidden = make("input", { class: "po__input", type: "hidden" });
+  const uploadField = make(
+    "div",
+    { class: "po__field", "data-po-field": true, "data-po-id": "artwork", "data-po-label": "Artwork", "data-po-price": "5" },
+    [make("input", { class: "po__file", type: "file" }), uploadHidden],
+  );
+  const summary = make("div", { class: "po__summary", "data-po-summary": true, hidden: true }, [
+    make("div", { "data-po-summary-lines": true }),
+    make("span", { "data-po-options-total": true }),
+    make("p", { "data-po-grand": true, hidden: true }, [make("span", { "data-po-grand-total": true })]),
+  ]);
+
+  return make(
+    "div",
+    {
+      class: "po",
+      id,
+      "data-po-root": true,
+      "data-po-source": source,
+      "data-po-currency": "USD",
+      "data-po-variant-ids": JSON.stringify([101]),
+      "data-po-variant-prices": JSON.stringify([5000]),
+      "data-po-pick-one": "Select at least one option.",
+      "data-po-each-label": "each",
+      "data-po-per-label": "per",
+    },
+    [swatchField, followUp, uploadField, summary],
+  );
+}
+
+async function runStorefrontScript({ doc, MockEvent, MockMutationObserver }) {
+  const vm = await import("node:vm");
+  const code = readFileSync(new URL("../extensions/product-options/assets/product-options.js", import.meta.url), "utf8");
+  const win = { Shopify: { currency: { active: "USD", rate: 1 } } };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    Event: MockEvent,
+    MutationObserver: MockMutationObserver,
+    Intl,
+    JSON,
+    Map,
+    Set,
+    Number,
+    String,
+    Math,
+    Object,
+    Array,
+    Boolean,
+  });
+  vm.runInContext(code, ctx);
+  return win;
+}
+
+test("manual placement renders inside product form, supports swatches, conditions, validation, uploads, pricing, and re-renders", async () => {
+  const dom = createMockDom();
+  const { doc, make, MockEvent, triggerMutations } = dom;
+
+  // Another earlier form on the page (e.g., quick-add) to prove manual placement binds to its enclosing form.
+  const otherForm = make("form", { action: "/cart/add" }, [make("button", { type: "submit", name: "add" })]);
+  const placeholder = make("div", { id: "countless-options" });
+  const addBtn = make("button", { type: "submit", name: "add" });
+  const productForm = make("form", { action: "/cart/add" }, [
+    make("input", { type: "hidden", name: "id", value: "101" }),
+    placeholder,
+    addBtn,
+  ]);
+  const tpl = make("template", { "data-po-manual": true });
+  tpl.content.append(buildOptionsRoot(make, { id: "po-manual-1", source: "manual" }));
+  doc.body.append(otherForm, productForm, tpl);
+
+  await runStorefrontScript(dom);
+
+  // Mounted inside #countless-options, bound to enclosing productForm (not otherForm).
+  const root = placeholder.querySelector("[data-po-root]");
+  assert.ok(root, "options should mount into #countless-options");
+  assert.equal(root.dataset.poSource, "manual");
+  assert.equal(productForm.getAttribute("data-po-blocked"), "");
+  assert.equal(otherForm.getAttribute("data-po-blocked"), null);
+
+  // Clicking Add to Cart while required swatch is unselected blocks submission and highlights errors.
+  const blockedClick = new MockEvent("click", { bubbles: true });
+  addBtn.dispatchEvent(blockedClick);
+  assert.equal(blockedClick.defaultPrevented, true);
+  assert.equal(root.classList.contains("po--checked"), true);
+
+  // Selecting Gold swatch updates swatch label, reveals conditional Engraving field, and keeps form blocked until Engraving is filled.
+  const gold = root.querySelector("#po-manual-1-1-2");
+  gold.checked = true;
+  gold.dispatchEvent(new MockEvent("change", { bubbles: true }));
+  assert.equal(root.querySelector("[data-po-picked]").textContent, ": Gold");
+  const engravingField = root.querySelector('[data-po-id="engraving"]');
+  assert.equal(engravingField.hidden, false);
+  assert.equal(productForm.getAttribute("data-po-blocked"), "");
+
+  // Filling Engraving + simulating file upload clears block and mirrors all properties + _options into productForm.
+  const engravingInput = engravingField.querySelector(".po__input");
+  engravingInput.value = "Happy Birthday";
+  engravingInput.dispatchEvent(new MockEvent("input", { bubbles: true }));
+
+  const uploadField = root.querySelector('[data-po-id="artwork"]');
+  const fileUrl = "https://cdn.shopify.com/s/files/1/0/files/art.png";
+  uploadField.dataset.poShow = "View image file";
+  const uploadHidden = uploadField.querySelector(".po__input");
+  uploadHidden.value = fileUrl;
+  uploadHidden.dispatchEvent(new MockEvent("input", { bubbles: true }));
+
+  assert.equal(productForm.getAttribute("data-po-blocked"), null);
+  assert.equal(root.querySelector("[data-po-options-total]").textContent, "+$30.00");
+  assert.equal(root.querySelector("[data-po-grand-total]").textContent, "$80.00");
+
+  const mirrorBox = productForm.querySelector('[data-po-mirror="po-manual-1"]');
+  assert.ok(mirrorBox, "mirror box should be appended to enclosing product form");
+  const mirrors = Object.fromEntries(mirrorBox.querySelectorAll("input").map((i) => [i.name, i.value]));
+  assert.equal(mirrors["properties[Color]"], "Gold (+$15.00)");
+  assert.equal(mirrors["properties[Engraving]"], "Happy Birthday (+$10.00)");
+  assert.equal(mirrors["properties[Artwork]"], "View image file (+$5.00)");
+  assert.equal(mirrors["properties[_Artwork]"], fileUrl);
+  assert.deepEqual(JSON.parse(mirrors["properties[_options]"]), {
+    color: ["Gold"],
+    engraving: "Happy Birthday",
+    artwork: fileUrl,
+  });
+
+  // Clicking Add to Cart once valid is allowed.
+  const validClick = new MockEvent("click", { bubbles: true });
+  addBtn.dispatchEvent(validClick);
+  assert.equal(validClick.defaultPrevented, false);
+
+  // Theme section re-render replacing #countless-options with an empty div re-mounts automatically.
+  placeholder.replaceChildren();
+  triggerMutations();
+  assert.ok(placeholder.querySelector("[data-po-root]"), "should re-mount after section re-render");
+});
+
+test("manual placement takes priority over app block and prevents duplicate rendering", async () => {
+  const dom = createMockDom();
+  const { doc, make } = dom;
+
+  const placeholder = make("div", { id: "countless-options" });
+  const form = make("form", { action: "/cart/add" }, [
+    make("input", { type: "hidden", name: "id", value: "101" }),
+    placeholder,
+    make("button", { type: "submit", name: "add" }),
+  ]);
+  const appBlock = buildOptionsRoot(make, { id: "po-block-9", source: "block" });
+  const tpl = make("template", { "data-po-manual": true });
+  tpl.content.append(buildOptionsRoot(make, { id: "po-manual-2", source: "manual" }));
+  doc.body.append(form, appBlock, tpl);
+
+  await runStorefrontScript(dom);
+
+  const roots = doc.querySelectorAll("[data-po-root]");
+  assert.equal(roots.length, 1, "only one product options root should exist");
+  assert.equal(roots[0].dataset.poSource, "manual");
+  assert.equal(placeholder.contains(roots[0]), true);
+  assert.equal(appBlock.isConnected, false, "app block must be removed when manual placement is present");
+});
+
+test("existing app block stays unchanged when manual snippet is absent (even if embed is enabled)", async () => {
+  const dom = createMockDom();
+  const { doc, make } = dom;
+
+  const form = make("form", { action: "/cart/add" }, [
+    make("input", { type: "hidden", name: "id", value: "101" }),
+    make("button", { type: "submit", name: "add" }),
+  ]);
+  const appBlock = buildOptionsRoot(make, { id: "po-block-7", source: "block" });
+  const section = make("div", { class: "shopify-section" }, [form, appBlock]);
+  const tpl = make("template", { "data-po-manual": true });
+  tpl.content.append(buildOptionsRoot(make, { id: "po-manual-7", source: "manual" }));
+  doc.body.append(section, tpl);
+
+  await runStorefrontScript(dom);
+
+  const roots = doc.querySelectorAll("[data-po-root]");
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0], appBlock);
+  assert.equal(appBlock.dataset.poReady, "true");
+  assert.equal(form.getAttribute("data-po-blocked"), "");
+});
+
+test("app embed renders nothing when neither #countless-options nor app block is present", async () => {
+  const dom = createMockDom();
+  const { doc, make } = dom;
+
+  const form = make("form", { action: "/cart/add" }, [make("button", { type: "submit", name: "add" })]);
+  const tpl = make("template", { "data-po-manual": true });
+  tpl.content.append(buildOptionsRoot(make, { id: "po-manual-8", source: "manual" }));
+  doc.body.append(form, tpl);
+
+  await runStorefrontScript(dom);
+
+  assert.equal(doc.querySelectorAll("[data-po-root]").length, 0);
+  assert.equal(form.getAttribute("data-po-blocked"), null);
+});
+
+test("app block relocates into #countless-options without duplication when app embed is off", async () => {
+  const dom = createMockDom();
+  const { doc, make } = dom;
+
+  const placeholder = make("div", { id: "countless-options" });
+  const form = make("form", { action: "/cart/add" }, [
+    make("input", { type: "hidden", name: "id", value: "101" }),
+    placeholder,
+    make("button", { type: "submit", name: "add" }),
+  ]);
+  const appBlock = buildOptionsRoot(make, { id: "po-block-10", source: "block" });
+  doc.body.append(form, appBlock);
+
+  await runStorefrontScript(dom);
+
+  const roots = doc.querySelectorAll("[data-po-root]");
+  assert.equal(roots.length, 1);
+  assert.equal(placeholder.contains(appBlock), true);
+  assert.equal(appBlock.dataset.poReady, "true");
+  assert.equal(form.getAttribute("data-po-blocked"), "");
 });

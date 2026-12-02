@@ -1,5 +1,9 @@
 /* Inherits the theme's font and colors; every tint is derived from currentColor
    so the block fits light and dark themes without settings. */
+#countless-options:empty {
+  display: none;
+}
+
 .po {
   --po-border: color-mix(in srgb, currentColor 22%, transparent);
   --po-border-hover: color-mix(in srgb, currentColor 45%, transparent);

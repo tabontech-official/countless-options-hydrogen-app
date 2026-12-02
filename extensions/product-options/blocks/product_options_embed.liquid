@@ -1,0 +1,40 @@
+{%- comment -%}
+  App embed for manual placement (Online Store → Themes → Customize → App embeds → Product options (Manual)).
+  Works on legacy (vintage) themes and Online Store 2.0 themes with custom product forms.
+  Renders the shared product_options_fields snippet inside an inert <template> so nothing appears
+  unless the page contains `<div id="countless-options"></div>`, where product-options.js mounts it.
+{%- endcomment -%}
+{%- if product != blank -%}
+  {%- assign fields = product.metafields["$app"].options.value -%}
+  {%- if fields != blank -%}
+    {%- assign root_id = 'po-manual-' | append: block.id -%}
+    <template data-po-manual>
+      {%- render 'product_options_fields', fields: fields, product: product, root_id: root_id, source: 'manual' -%}
+    </template>
+    {%- assign uploads = fields | where: 'type', 'file' -%}
+    {%- if uploads.size > 0 -%}
+      <script src="{{ 'product-options-upload.js' | asset_url }}" defer></script>
+      <script
+        src="{{ 'product-options-links.js' | asset_url }}"
+        data-view-image="{{ 'product_options.view_image' | t | escape }}"
+        data-view-file="{{ 'product_options.view_file' | t | escape }}"
+        defer
+      ></script>
+    {%- endif -%}
+  {%- elsif request.design_mode -%}
+    <template data-po-manual>
+      <div class="po po--empty" data-po-empty>{{ 'product_options.empty' | t }}</div>
+    </template>
+  {%- endif -%}
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "Product options (Manual)",
+  "target": "body",
+  "enabled_on": { "templates": ["product"] },
+  "stylesheet": "product-options.css",
+  "javascript": "product-options.js",
+  "settings": []
+}
+{% endschema %}
