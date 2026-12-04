@@ -29,6 +29,12 @@ function signed(shop, resourceUrl, token) {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
+export const loader = () =>
+  new Response("Method Not Allowed", {
+    status: 405,
+    headers: { Allow: "POST" },
+  });
+
 export const action = async ({ request }) => {
   const { admin, session } = await authenticate.public.appProxy(request);
   if (!admin) return fail("failed", 401);
