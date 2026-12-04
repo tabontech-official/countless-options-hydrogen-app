@@ -97,7 +97,12 @@ export async function createUpgradeCharge(admin, session) {
   const returnUrl = `https://admin.shopify.com/store/${cleanShop}/apps/${appHandle}/app?charge_id=approved`;
   const planName = process.env.SHOPIFY_BILLING_PLAN || "The Elevate";
 
-  let isTest = true;
+  // Default to real (non-test) billing in production. Only enable test mode when explicitly
+  // requested via BILLING_TEST_MODE=true, running outside production, or Shopify reports a
+  // Partner Development store (which cannot approve non-test charges). Never fall back to test=true on error.
+  const isProd = process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production";
+  let partnerDev = false;
+  let planDisplayName = null;
   try {
     const shopQuery = await admin.graphql(
       `#graphql
@@ -105,17 +110,29 @@ export async function createUpgradeCharge(admin, session) {
         shop {
           plan {
             partnerDevelopment
+            publicDisplayName
           }
         }
       }`
     );
     const shopJson = await shopQuery.json();
-    const partnerDev = shopJson?.data?.shop?.plan?.partnerDevelopment;
-    isTest = Boolean(partnerDev) || process.env.NODE_ENV !== "production";
+    partnerDev = shopJson?.data?.shop?.plan?.partnerDevelopment === true;
+    planDisplayName = shopJson?.data?.shop?.plan?.publicDisplayName ?? null;
   } catch (err) {
-    console.warn("[BILLING] Could not check partnerDevelopment, using test=true:", err?.message);
-    isTest = true;
+    console.warn("[BILLING] Could not check partnerDevelopment; keeping production live billing:", err?.message);
   }
+  const isTest = process.env.BILLING_TEST_MODE === "true" || !isProd || partnerDev;
+  console.log(
+    JSON.stringify({
+      event: "BILLING_CREATE_CHARGE",
+      shop,
+      planName,
+      partnerDevelopment: partnerDev,
+      planDisplayName,
+      isProd,
+      isTest,
+    }),
+  );
 
   const response = await admin.graphql(
     `#graphql

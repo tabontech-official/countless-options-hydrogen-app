@@ -1,33 +1,75 @@
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { rulesOf } from "../options";
-import { ruleMatches, syncProducts } from "../options.server";
+import {
+  drainWebhookQueue,
+  enqueueWebhookJob,
+  extractWebhookMeta,
+  logWebhookMetric,
+  scheduleBackgroundTask,
+  webhookErrorResponse,
+} from "../webhook-queue.server";
 
-// collections/update: products were added to or removed from a collection by hand, or its rules
-// changed. Shopify doesn't say which products, so every set with a condition on this collection
-// rechecks what it matched before (recorded by syncProducts) and what it matches now.
-// Products that join an automated collection because their tags changed arrive through
-// products/update instead.
+// collections/update: verifies HMAC, checks if any active rule-based set references this collection,
+// and durably enqueues the sync job so large collections never breach Shopify's 5s webhook deadline.
 export const action = async ({ request }) => {
-  const { shop, admin, payload } = await authenticate.webhook(request);
-  if (!admin) return new Response(); // the app was uninstalled
+  const startedAt = Date.now();
+  let shop;
+  let topic;
+  let webhookId;
+  try {
+    const ctx = await authenticate.webhook(request);
+    shop = ctx.shop;
+    topic = ctx.topic;
+    const { admin, payload } = ctx;
+    const meta = extractWebhookMeta(request, { shop, topic, payload });
+    webhookId = meta.webhookId;
 
-  const sets = await prisma.optionSet.findMany({
-    where: { shop, status: "ACTIVE" },
-    select: { rules: true, products: { select: { productId: true } } },
-  });
-  const affected = sets.filter((s) =>
-    rulesOf(s.rules).conditions.some((c) => c.field === "collection" && c.value === payload.admin_graphql_api_id),
-  );
-  if (affected.length) {
-    // Only products in the collection now can have newly matched; the rest stay as recorded.
-    // (Searching each set's whole rules could scan every product, e.g. "any" with a metafield.)
-    const { ids: inCollection } = await ruleMatches(admin, {
-      mode: "match",
-      match: "all",
-      conditions: [{ field: "collection", op: "is", value: payload.admin_graphql_api_id }],
+    if (!admin) {
+      logWebhookMetric({ topic, shop, webhookId, outcome: "skipped_uninstalled", durationMs: Date.now() - startedAt, status: 200 });
+      return new Response();
+    }
+
+    const sets = await prisma.optionSet.findMany({
+      where: { shop, status: "ACTIVE" },
+      select: { rules: true },
     });
-    await syncProducts(admin, shop, [...affected.flatMap((s) => s.products.map((p) => p.productId)), ...inCollection]);
+    const affected = sets.some((s) =>
+      rulesOf(s.rules).conditions.some((c) => c.field === "collection" && c.value === meta.resourceId),
+    );
+    if (!affected) {
+      logWebhookMetric({ topic, shop, webhookId, outcome: "skipped_unaffected", durationMs: Date.now() - startedAt, status: 200 });
+      return new Response();
+    }
+
+    const queued = await enqueueWebhookJob({
+      webhookId: meta.webhookId,
+      shop,
+      topic,
+      resourceId: meta.resourceId,
+      dedupeKey: meta.dedupeKey,
+      eventTimestamp: meta.eventTimestamp,
+      payload: {
+        id: payload?.id ?? null,
+        admin_graphql_api_id: meta.resourceId,
+        updated_at: payload?.updated_at ?? null,
+      },
+    });
+
+    if (queued.enqueued) {
+      scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 3, timeBudgetMs: 20_000 }));
+    }
+
+    logWebhookMetric({
+      topic,
+      shop,
+      webhookId,
+      outcome: queued.enqueued ? "queued" : queued.duplicate ? "duplicate" : queued.reason ?? "skipped",
+      durationMs: Date.now() - startedAt,
+      status: 200,
+    });
+    return new Response();
+  } catch (error) {
+    return webhookErrorResponse(error, { topic, shop, webhookId, startedAt });
   }
-  return new Response();
 };

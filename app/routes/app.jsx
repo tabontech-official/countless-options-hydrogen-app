@@ -3,7 +3,10 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
 import { authenticate, notifyInstall } from "../shopify.server";
 import { repairPricing } from "../options.server";
+import { drainWebhookQueue, scheduleBackgroundTask } from "../webhook-queue.server";
 import styles from "../styles/app.css?url";
+
+let lastOpportunisticSweep = 0;
 
 export const links = () => [{ rel: "stylesheet", href: styles }];
 
@@ -26,6 +29,11 @@ export const loader = async ({ request }) => {
   await repairPricing(admin, session.shop).catch((error) => console.error("repairPricing", error));
   // Sends a new install to Make (once per installation, checked once per server start); never throws.
   await notifyInstall(admin, session.shop);
+  // Opportunistic safety-net drain (throttled to 30s per warm instance) via Vercel waitUntil.
+  if (Date.now() - lastOpportunisticSweep > 30_000) {
+    lastOpportunisticSweep = Date.now();
+    scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 3, timeBudgetMs: 10_000 }));
+  }
 
   // eslint-disable-next-line no-undef
   return { apiKey: process.env.SHOPIFY_API_KEY || "", shop: session.shop };

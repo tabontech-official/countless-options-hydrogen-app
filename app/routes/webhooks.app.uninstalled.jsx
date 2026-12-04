@@ -1,12 +1,25 @@
 import { authenticate } from "../shopify.server";
 import { eraseShopData } from "../options.server";
+import { extractWebhookMeta, logWebhookMetric, webhookErrorResponse } from "../webhook-queue.server";
 
-// app/uninstalled: erase everything the app holds for the shop right away (option sets, their
-// product links, sessions). shop/redact (webhooks.compliance.jsx) erases it again 48h later.
-// Safe to repeat: Shopify may send this more than once, even after the data is gone.
+// app/uninstalled: atomically erase shop option sets/sessions/billing, cancel active queued jobs,
+// and stamp ShopEventState.uninstalledAt so late pre-uninstall webhooks are rejected.
 export const action = async ({ request }) => {
-  const { shop, topic } = await authenticate.webhook(request);
-  console.log(`Received ${topic} webhook for ${shop}`);
-  await eraseShopData(shop);
-  return new Response();
+  const startedAt = Date.now();
+  let shop;
+  let topic;
+  let webhookId;
+  try {
+    const ctx = await authenticate.webhook(request);
+    shop = ctx.shop;
+    topic = ctx.topic;
+    const meta = extractWebhookMeta(request, { shop, topic, payload: ctx.payload });
+    webhookId = meta.webhookId;
+
+    await eraseShopData(shop, { uninstalledAt: meta.eventTimestamp, eraseAll: false });
+    logWebhookMetric({ topic, shop, webhookId, outcome: "processed", durationMs: Date.now() - startedAt, status: 200 });
+    return new Response();
+  } catch (error) {
+    return webhookErrorResponse(error, { topic, shop, webhookId, startedAt });
+  }
 };

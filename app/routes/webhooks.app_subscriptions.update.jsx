@@ -1,48 +1,64 @@
 import { authenticate } from "../shopify.server";
-import { forgetPlan, getPlan } from "../billing.server";
-import { applyAllSets, enforceFreeDowngrade } from "../options.server";
-import { PLAN_FREE, PLAN_PRO } from "../options";
+import {
+  drainWebhookQueue,
+  enqueueWebhookJob,
+  extractWebhookMeta,
+  logWebhookMetric,
+  scheduleBackgroundTask,
+  webhookErrorResponse,
+} from "../webhook-queue.server";
 
 /**
  * Webhook handler for app_subscriptions/update.
- * NOTE: As of April 28, 2026, Shopify App Pricing officially stopped emitting APP_SUBSCRIPTIONS_UPDATE webhooks.
- * Subscription reconciliation is now primarily driven by Partner API activeSubscription queries and scheduled cron jobs.
- * This handler is maintained for legacy backwards-compatibility, receiving any lingering events idempotently.
+ * Verifies HMAC and durably enqueues billing reconciliation so full-catalog Pro/Free syncs
+ * never breach Shopify's 5s timeout or starve the connection pool.
  */
 export const action = async ({ request }) => {
-  const { shop, admin, topic, payload } = await authenticate.webhook(request);
-  if (!admin) return new Response(); // store uninstalled
-
-  console.log(`[BILLING_WEBHOOK] Received ${topic} for ${shop}`, {
-    status: payload?.app_subscription?.status,
-    name: payload?.app_subscription?.name,
-  });
-
+  const startedAt = Date.now();
+  let shop;
+  let topic;
+  let webhookId;
   try {
-    // Drop cache and reconcile authoritative state from Shopify
-    forgetPlan(shop);
-    const plan = await getPlan(admin, shop, { maxAge: 0 });
+    const ctx = await authenticate.webhook(request);
+    shop = ctx.shop;
+    topic = ctx.topic;
+    const { admin, payload } = ctx;
+    const meta = extractWebhookMeta(request, { shop, topic, payload });
+    webhookId = meta.webhookId;
 
-    console.log(`[BILLING_WEBHOOK] ${shop}: reconciled plan:`, {
-      selectedPlan: plan.selectedPlan,
-      effectivePlan: plan.effectivePlan,
-      status: plan.billingStatus,
-      isDowngrading: plan.isDowngrading,
-      paidThrough: plan.currentPeriodEnd,
+    if (!admin) {
+      logWebhookMetric({ topic, shop, webhookId, outcome: "skipped_uninstalled", durationMs: Date.now() - startedAt, status: 200 });
+      return new Response();
+    }
+
+    const queued = await enqueueWebhookJob({
+      webhookId: meta.webhookId,
+      shop,
+      topic,
+      resourceId: meta.resourceId,
+      dedupeKey: meta.dedupeKey,
+      eventTimestamp: meta.eventTimestamp,
+      payload: {
+        status: payload?.app_subscription?.status ?? null,
+        name: payload?.app_subscription?.name ?? null,
+        admin_graphql_api_id: payload?.app_subscription?.admin_graphql_api_id ?? null,
+      },
     });
 
-    if (plan.effectivePlan === PLAN_PRO) {
-      // Pro active: restore options for all configured products idempotently
-      await applyAllSets(admin, shop);
-    } else if (plan.effectivePlan === PLAN_FREE) {
-      // Free active: enforce 100-product entitlement deterministically
-      await enforceFreeDowngrade(admin, shop);
+    if (queued.enqueued) {
+      scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 3, timeBudgetMs: 20_000 }));
     }
-  } catch (error) {
-    console.error(`[BILLING_WEBHOOK] ${shop}: reconciliation failed:`, error?.message ?? error);
-    // Rethrow to let Shopify retry if transient
-    throw error;
-  }
 
-  return new Response(null, { status: 200 });
+    logWebhookMetric({
+      topic,
+      shop,
+      webhookId,
+      outcome: queued.enqueued ? "queued" : queued.duplicate ? "duplicate" : queued.reason ?? "skipped",
+      durationMs: Date.now() - startedAt,
+      status: 200,
+    });
+    return new Response(null, { status: 200 });
+  } catch (error) {
+    return webhookErrorResponse(error, { topic, shop, webhookId, startedAt });
+  }
 };

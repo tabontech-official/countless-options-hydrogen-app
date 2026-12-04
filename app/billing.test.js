@@ -73,6 +73,10 @@ global.prismaGlobal = {
         const toDelete = new Set(where.OR.map((item) => `${item.optionSetId}:::${item.productId}`));
         db.rows = db.rows.filter((r) => !toDelete.has(`${r.optionSetId}:::${r.productId}`));
         db.deleted.push(...where.OR);
+      } else if (where?.optionSetId && where?.productId?.in) {
+        const ids = new Set(where.productId.in);
+        db.rows = db.rows.filter((r) => !(r.optionSetId === where.optionSetId && ids.has(r.productId)));
+        db.deleted.push(...where.productId.in.map((productId) => ({ optionSetId: where.optionSetId, productId })));
       } else if (where?.productId) {
         db.rows = db.rows.filter((r) => r.productId !== where.productId);
       }
@@ -889,4 +893,66 @@ test("isBlockInTheme detects either the Product options app block or the enabled
 
   // Deep link targets the product_options_embed app embed
   assert.match(manualEmbedUrl("demo.myshopify.com"), /editor\?context=apps&activateAppId=.*\/product_options_embed$/);
+});
+
+test("createUpgradeCharge uses test=false for live production stores and never falls back to test=true on error", async () => {
+  const { createUpgradeCharge } = await import("./billing.server.js");
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevVercelEnv = process.env.VERCEL_ENV;
+  const prevTestMode = process.env.BILLING_TEST_MODE;
+  process.env.NODE_ENV = "production";
+  process.env.VERCEL_ENV = "production";
+  delete process.env.BILLING_TEST_MODE;
+
+  const makeAdmin = (shopCheckHandler) => {
+    const captured = [];
+    return {
+      captured,
+      graphql: async (query, opts) => {
+        if (query.includes("CheckDevShop")) return shopCheckHandler();
+        captured.push(opts?.variables);
+        return {
+          json: async () => ({
+            data: {
+              appSubscriptionCreate: {
+                appSubscription: { id: "gid://shopify/AppSubscription/1", name: "The Elevate", status: "PENDING" },
+                confirmationUrl: "https://example.myshopify.com/admin/charges/confirm",
+                userErrors: [],
+              },
+            },
+          }),
+        };
+      },
+    };
+  };
+
+  try {
+    // 1. Live merchant store in production -> test: false
+    const liveAdmin = makeAdmin(async () => ({
+      json: async () => ({ data: { shop: { plan: { partnerDevelopment: false, publicDisplayName: "Basic" } } } }),
+    }));
+    await createUpgradeCharge(liveAdmin, { shop: "live-merchant.myshopify.com" });
+    assert.equal(liveAdmin.captured[0].test, false);
+
+    // 2. CheckDevShop error in production -> still test: false (never silently grants free test charge!)
+    const errAdmin = makeAdmin(async () => {
+      throw new Error("Transient GraphQL timeout");
+    });
+    await createUpgradeCharge(errAdmin, { shop: "live-merchant.myshopify.com" });
+    assert.equal(errAdmin.captured[0].test, false);
+
+    // 3. Partner Development store -> test: true (required by Shopify for dev stores)
+    const devAdmin = makeAdmin(async () => ({
+      json: async () => ({ data: { shop: { plan: { partnerDevelopment: true, publicDisplayName: "Development" } } } }),
+    }));
+    await createUpgradeCharge(devAdmin, { shop: "partner-dev.myshopify.com" });
+    assert.equal(devAdmin.captured[0].test, true);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = prevVercelEnv;
+    if (prevTestMode === undefined) delete process.env.BILLING_TEST_MODE;
+    else process.env.BILLING_TEST_MODE = prevTestMode;
+  }
 });

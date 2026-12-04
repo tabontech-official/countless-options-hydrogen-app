@@ -38,16 +38,30 @@ export const loader = async ({ request }) => {
     }
     return p;
   };
-  const [latest, activeSets, draft, products, totalProducts, blockAdded, shopName, plan] = await Promise.all([
-    prisma.optionSet.findFirst({ where: { shop }, orderBy: { updatedAt: "desc" }, select: { id: true } }),
-    prisma.optionSet.findMany({ where: { shop, status: "ACTIVE" }, select: { fields: true } }),
-    prisma.optionSet.count({ where: { shop, status: "DRAFT" } }),
+  // Collapse 3 optionSet queries into 1 and serialize DB reads so a single dashboard load
+  // never claims more than 1 connection from the 3-connection serverless pool.
+  const loadDbStats = async () => {
+    const allSets = await prisma.optionSet.findMany({
+      where: { shop },
+      orderBy: { updatedAt: "desc" },
+      select: { id: true, status: true, fields: true },
+    });
     // Hand-picked products and recorded rule matches alike (see syncProducts).
-    prisma.optionSetProduct.findMany({
+    const products = await prisma.optionSetProduct.findMany({
       where: { optionSet: { shop, status: "ACTIVE" } },
       distinct: ["productId"],
       select: { productId: true },
-    }),
+    });
+    return {
+      latest: allSets[0] ?? null,
+      activeSets: allSets.filter((s) => s.status === "ACTIVE"),
+      draft: allSets.filter((s) => s.status === "DRAFT").length,
+      products,
+    };
+  };
+
+  const [dbStats, totalProducts, blockAdded, shopName, plan] = await Promise.all([
+    loadDbStats(),
     countProducts(admin),
     isBlockInTheme(admin),
     // The welcome line can do without the name, so a failed read doesn't take the whole dashboard down.
@@ -68,6 +82,7 @@ export const loader = async ({ request }) => {
         return null;
       }),
   ]);
+  const { latest, activeSets, draft, products } = dbStats;
 
   // Live fields only: what customers actually see on product pages.
   const fields = activeSets.flatMap((s) => s.fields);

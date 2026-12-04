@@ -1,6 +1,7 @@
 import prisma from "./db.server";
 import { forgetPlan, getEntitledProductIds, productLimit, productsWithOptions } from "./billing.server";
 import { METAFIELD_TYPES, appliesTo, hasPrices, mergeFields, rulesOf, rulesSearch } from "./options";
+import { recordProductSyncStates, WEBHOOK_STATUS } from "./webhook-queue.server";
 
 export const BLOCK_HANDLE = "product_options";
 export const EMBED_HANDLE = "product_options_embed";
@@ -66,6 +67,7 @@ export async function syncProducts(admin, shop, productIds, limit) {
 
   const toSet = [];
   const toDelete = [];
+  const writtenProducts = [];
   const matched = [];
   const unmatched = [];
   // Records which rule sets apply to a product and queues its write, if its options change.
@@ -77,6 +79,7 @@ export async function syncProducts(admin, shop, productIds, limit) {
     }
     const fields = mergeFields(applying.map((s) => s.fields));
     if (fields.length ? canonical(current) === canonical(fields) : !current) return;
+    writtenProducts.push(product);
     if (fields.length) toSet.push({ ownerId: product.id, namespace: "$app", key: "options", type: "json", value: JSON.stringify(fields) });
     else toDelete.push({ ownerId: product.id, namespace: "$app", key: "options" });
   };
@@ -149,6 +152,14 @@ export async function syncProducts(admin, shop, productIds, limit) {
   }
   if (skipped) console.log(`[PLAN] ${shop}: ${skipped} products didn't get options; the Free plan's limit is reached`);
 
+  // Record sync fingerprints BEFORE calling Shopify metafield mutations so self-triggered
+  // products/update webhook echoes arriving immediately are recognized on any serverless instance.
+  if (writtenProducts.length) {
+    await recordProductSyncStates(shop, writtenProducts).catch((err) =>
+      console.warn("[SYNC] Couldn't record product sync state:", err?.message),
+    );
+  }
+
   // Both mutations accept at most 25 metafields per call.
   for (const metafields of chunks(toSet, 25)) {
     const data = await gql(
@@ -177,7 +188,20 @@ export async function syncProducts(admin, shop, productIds, limit) {
 
   // Recorded only once the store is updated, so the records always describe what's live.
   if (matched.length) await prisma.optionSetProduct.createMany({ data: matched, skipDuplicates: true });
-  for (const rows of chunks(unmatched, 500)) await prisma.optionSetProduct.deleteMany({ where: { OR: rows } });
+  if (unmatched.length) {
+    // Group by optionSetId so Postgres uses the composite PK index instead of a huge OR list.
+    const bySet = new Map();
+    for (const row of unmatched) {
+      let list = bySet.get(row.optionSetId);
+      if (!list) bySet.set(row.optionSetId, (list = []));
+      list.push(row.productId);
+    }
+    for (const [optionSetId, productIds] of bySet) {
+      for (const batch of chunks(productIds, 500)) {
+        await prisma.optionSetProduct.deleteMany({ where: { optionSetId, productId: { in: batch } } });
+      }
+    }
+  }
   return skipped;
 }
 
@@ -294,16 +318,49 @@ async function linkAddon(admin, transform, variantId) {
 }
 
 // Everything the app stores for a shop: option sets (their product links go with them, onDelete
-// Cascade) and sessions. One transaction, so an erase never stops halfway.
-// Data in the merchant's own store stays theirs: uploaded files (they're attached to orders) and
-// the "Option add-ons" product, which Shopify no longer lets the app touch once uninstalled.
-export async function eraseShopData(shop) {
+// Cascade), sessions, billing state, sync suppression state, and queued webhook jobs.
+// One transaction, so an erase never stops halfway.
+// On app/uninstalled (eraseAll: false): cancels active queued jobs and stamps ShopEventState.uninstalledAt
+// so stale pre-uninstall webhooks arriving late are rejected.
+// On shop/redact (eraseAll: true): deletes all WebhookJob and ShopEventState rows completely.
+export async function eraseShopData(shop, { uninstalledAt = new Date(), eraseAll = false } = {}) {
   const operations = [
     prisma.optionSet.deleteMany({ where: { shop } }),
     prisma.session.deleteMany({ where: { shop } }),
   ];
   if (prisma?.shopBilling) {
     operations.push(prisma.shopBilling.deleteMany({ where: { shop } }));
+  }
+  if (prisma?.productSyncState) {
+    operations.push(prisma.productSyncState.deleteMany({ where: { shop } }));
+  }
+  if (eraseAll) {
+    if (prisma?.webhookJob) operations.push(prisma.webhookJob.deleteMany({ where: { shop } }));
+    if (prisma?.shopEventState) operations.push(prisma.shopEventState.deleteMany({ where: { shop } }));
+  } else {
+    if (prisma?.webhookJob) {
+      operations.push(
+        prisma.webhookJob.updateMany({
+          where: { shop, status: { in: [WEBHOOK_STATUS.PENDING, WEBHOOK_STATUS.PROCESSING] } },
+          data: {
+            status: WEBHOOK_STATUS.CANCELLED,
+            lockedAt: null,
+            lockedBy: null,
+            completedAt: uninstalledAt,
+            lastError: "Cancelled on shop uninstall",
+          },
+        }),
+      );
+    }
+    if (prisma?.shopEventState) {
+      operations.push(
+        prisma.shopEventState.upsert({
+          where: { shop },
+          create: { shop, uninstalledAt },
+          update: { uninstalledAt },
+        }),
+      );
+    }
   }
   await prisma.$transaction(operations);
   forgetPlan(shop); // this server instance's memory of the old plan goes too: a reinstall starts on Free
