@@ -973,3 +973,31 @@ test("app block relocates into #countless-options without duplication when app e
   assert.equal(appBlock.dataset.poReady, "true");
   assert.equal(form.getAttribute("data-po-blocked"), "");
 });
+
+test("shopify.app.toml declares valid [network_access] allowed_sources matching storefront origins", () => {
+  const toml = readFileSync(new URL("../shopify.app.toml", import.meta.url), "utf8");
+  const section = toml.match(/\[network_access\][\s\S]*?(?=\n\[|$)/)?.[0];
+  assert.ok(section, "shopify.app.toml must declare a [network_access] section");
+
+  const listMatch = section.match(/allowed_sources\s*=\s*\[([\s\S]*?)\]/);
+  assert.ok(listMatch, "[network_access] must define allowed_sources");
+
+  const sources = [...listMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(sources, ["https://shopify-staged-uploads.storage.googleapis.com"]);
+
+  for (const src of sources) {
+    assert.equal(src, src.toLowerCase(), `origin must be lowercase: ${src}`);
+    assert.match(src, /^https:\/\/[a-z0-9.-]+$/, `origin must be an HTTPS origin with no path, port, or trailing slash: ${src}`);
+    assert.ok(!src.includes("*"), `avoid broad wildcards: ${src}`);
+  }
+
+  // Ensure storefront extension files do not reference undeclared third-party origins.
+  const extDir = new URL("../extensions/product-options/", import.meta.url);
+  for (const file of readdirSync(extDir, { recursive: true }).filter((f) => /\.(js|css|liquid)$/.test(f))) {
+    const content = readFileSync(new URL(file.replaceAll("\\", "/"), extDir), "utf8");
+    const urls = [...content.matchAll(/https?:\/\/[^\s"'`)\\]+/g)].map((m) => m[0]);
+    for (const url of urls) {
+      assert.match(url, /^https:\/\/cdn\.shopify\.com\//, `unexpected external URL in ${file}: ${url}`);
+    }
+  }
+});

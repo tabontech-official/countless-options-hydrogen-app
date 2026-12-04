@@ -51,6 +51,15 @@ url = "https://countless-options-hydrogen-app.vercel.app/proxy"
 subpath = "countless-options"
 prefix = "apps"
 
+[network_access]
+# Storefront file uploads (product-options-upload.js) POST directly to the pre-signed
+# Shopify staged-upload bucket returned by stagedUploadsCreate(resource: FILE, httpMethod: POST).
+# All other storefront requests are same-origin (/cart.js, /apps/countless-options/upload)
+# or Shopify-served theme extension assets.
+allowed_sources = [
+  "https://shopify-staged-uploads.storage.googleapis.com"
+]
+
 [product.metafields.app.options]
 type = "json"
 name = "Product options"
