@@ -1,5 +1,5 @@
 {
-  "buildCommand": "npx prisma generate && npx react-router build",
+  "buildCommand": "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=1 npx prisma migrate deploy && npx prisma generate && npx react-router build",
   "crons": [
     {
       "path": "/api/cron/billing-reconcile",

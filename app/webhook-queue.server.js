@@ -192,9 +192,15 @@ export async function shouldSuppressProductWebhook(shop, payload, eventTimestamp
   const productId = payload?.admin_graphql_api_id || (payload?.id ? `gid://shopify/Product/${payload.id}` : null);
   if (!productId || !db?.productSyncState) return { suppress: false };
 
-  const syncState = await db.productSyncState.findUnique({
-    where: { shop_productId: { shop, productId } },
-  });
+  let syncState = null;
+  try {
+    syncState = await db.productSyncState.findUnique({
+      where: { shop_productId: { shop, productId } },
+    });
+  } catch (error) {
+    if (error?.code === "P2021") return { suppress: false };
+    throw error;
+  }
   if (!syncState) return { suppress: false };
 
   const incomingFp = productPayloadFingerprint(payload);
@@ -227,9 +233,13 @@ export async function enqueueWebhookJob(
   db = prisma,
 ) {
   if (db?.shopEventState) {
-    const state = await db.shopEventState.findUnique({ where: { shop } });
-    if (state?.uninstalledAt && eventTimestamp && new Date(eventTimestamp) < new Date(state.uninstalledAt)) {
-      return { enqueued: false, stale: true, reason: "stale_pre_uninstall" };
+    try {
+      const state = await db.shopEventState.findUnique({ where: { shop } });
+      if (state?.uninstalledAt && eventTimestamp && new Date(eventTimestamp) < new Date(state.uninstalledAt)) {
+        return { enqueued: false, stale: true, reason: "stale_pre_uninstall" };
+      }
+    } catch (error) {
+      if (error?.code !== "P2021") throw error;
     }
   }
 
