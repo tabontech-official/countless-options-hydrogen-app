@@ -4,6 +4,7 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { validateOptionSet } from "../options";
 import { TEMPLATES, findTemplate, templateFields } from "../templates";
+import { invalidateShopRuleCache } from "../webhook-queue.server";
 import { TemplateGallery } from "../components/TemplateGallery";
 
 export const loader = async ({ request }) => {
@@ -24,6 +25,7 @@ export const action = async ({ request }) => {
   const set = await prisma.optionSet.create({
     data: { shop: session.shop, name: data.name, status: data.status, fields: data.fields },
   });
+  invalidateShopRuleCache(session.shop);
   return redirect(`/app/option-sets/${set.id}?created`);
 };
 

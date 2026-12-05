@@ -1,10 +1,9 @@
 import { authenticate } from "../shopify.server";
 import {
-  drainWebhookQueue,
   enqueueWebhookJob,
   extractWebhookMeta,
   logWebhookMetric,
-  scheduleBackgroundTask,
+  scheduleQueueDrain,
   webhookErrorResponse,
 } from "../webhook-queue.server";
 
@@ -46,7 +45,7 @@ export const action = async ({ request }) => {
     });
 
     if (queued.enqueued) {
-      scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 3, timeBudgetMs: 20_000 }));
+      scheduleQueueDrain({ maxJobs: 3, timeBudgetMs: 20_000 });
     }
 
     logWebhookMetric({

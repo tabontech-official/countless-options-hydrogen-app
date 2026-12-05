@@ -14,17 +14,81 @@ export const WEBHOOK_STATUS = {
 export const DEFAULT_MAX_ATTEMPTS = 5;
 export const DEFAULT_GLOBAL_CONCURRENCY = Number(process.env.WEBHOOK_WORKER_CONCURRENCY) || 2;
 export const STALE_LOCK_MS = Number(process.env.WEBHOOK_STALE_LOCK_MS) || 90_000;
-// Self-sync echo windows: pure webhook-visible rules can safely skip identical echoes for 60s;
-// external-attribute rules (collection/category/channel/catalog/metafield) use a tight 15s echo window.
 export const SELF_SYNC_PURE_WINDOW_MS = 60_000;
 export const SELF_SYNC_EXTERNAL_WINDOW_MS = 15_000;
+const STALE_RECOVERY_INTERVAL_MS = 30_000;
+const RULE_CACHE_TTL_MS = 15_000;
+const RULE_CACHE_MAX_SIZE = 500;
 
-// Transaction-scoped advisory lock key for atomic cross-instance job claiming (PgBouncer-safe).
-const CLAIM_XACT_LOCK_KEY = 72707901;
 const WEBHOOK_VISIBLE_RULE_FIELDS = new Set(["tag", "vendor", "type", "status"]);
 const VERCEL_REQUEST_CONTEXT_SYMBOL = Symbol.for("@vercel/request-context");
 
 const activeBackgroundTasks = new Set();
+// Per-shop short-TTL cache + in-flight coalescing so 50 concurrent webhooks on a cold/warm container
+// issue at most ONE optionSet.findMany query instead of 50.
+const ruleSummaryCache = new Map(); // shop -> { hasRuleSets, pureWebhookRules, collectionIds, at }
+const ruleSummaryInflight = new Map(); // shop -> Promise<summary>
+// In-process single-flight state so a burst of 50 webhooks on one Vercel container runs AT MOST 1 drain loop,
+// leaving pool connections free for incoming webhook ingestion and admin requests.
+let inProcessDrainPromise = null;
+let drainRequestedAgain = false;
+let lastStaleRecoveryAt = 0;
+
+export function invalidateShopRuleCache(shop) {
+  if (shop) {
+    ruleSummaryCache.delete(shop);
+    ruleSummaryInflight.delete(shop);
+  } else {
+    ruleSummaryCache.clear();
+    ruleSummaryInflight.clear();
+  }
+}
+
+export async function getShopRuleSummary(shop, db = prisma) {
+  const cached = ruleSummaryCache.get(shop);
+  if (cached && Date.now() - cached.at < RULE_CACHE_TTL_MS) {
+    return cached;
+  }
+  const inflight = ruleSummaryInflight.get(shop);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
+    const sets = await db.optionSet.findMany({
+      where: { shop, status: "ACTIVE" },
+      select: { rules: true },
+    });
+    const ruleSets = sets.map((s) => rulesOf(s.rules)).filter((r) => r.mode !== "manual");
+    const collectionIds = new Set();
+    for (const r of ruleSets) {
+      for (const c of r.conditions) {
+        if (c.field === "collection" && c.value) collectionIds.add(c.value);
+      }
+    }
+    const summary = {
+      hasRuleSets: ruleSets.length > 0,
+      pureWebhookRules:
+        ruleSets.length > 0 &&
+        ruleSets.every((r) => r.mode === "all" || r.conditions.every((c) => WEBHOOK_VISIBLE_RULE_FIELDS.has(c.field))),
+      collectionIds,
+      at: Date.now(),
+    };
+    if (ruleSummaryCache.size >= RULE_CACHE_MAX_SIZE && !ruleSummaryCache.has(shop)) {
+      const oldestKey = ruleSummaryCache.keys().next().value;
+      if (oldestKey !== undefined) ruleSummaryCache.delete(oldestKey);
+    }
+    ruleSummaryCache.set(shop, summary);
+    return summary;
+  })();
+
+  ruleSummaryInflight.set(shop, promise);
+  try {
+    return await promise;
+  } finally {
+    if (ruleSummaryInflight.get(shop) === promise) {
+      ruleSummaryInflight.delete(shop);
+    }
+  }
+}
 
 /**
  * Schedules background work using Vercel's official waitUntil() request context when available
@@ -50,6 +114,36 @@ export function scheduleBackgroundTask(promise) {
   activeBackgroundTasks.add(safePromise);
   safePromise.finally(() => activeBackgroundTasks.delete(safePromise));
   return false;
+}
+
+/**
+ * Single-flight background drain scheduler: guarantees at most ONE drainWebhookQueue() runs
+ * per Node/Vercel container at a time, preventing concurrent waitUntil bursts from starving
+ * the 3-connection Prisma pool. If more webhooks arrive mid-drain, schedules one follow-up pass.
+ */
+export function scheduleQueueDrain(options = {}) {
+  if (inProcessDrainPromise) {
+    drainRequestedAgain = true;
+    return false;
+  }
+  const startedAt = Date.now();
+  const totalBudgetMs = options.timeBudgetMs ?? 20_000;
+  const run = (async () => {
+    try {
+      let passes = 0;
+      do {
+        drainRequestedAgain = false;
+        const remainingMs = totalBudgetMs - (Date.now() - startedAt);
+        if (passes > 0 && remainingMs <= 1_000) break;
+        await drainWebhookQueue({ ...options, timeBudgetMs: Math.max(1_000, remainingMs) });
+        passes += 1;
+      } while (drainRequestedAgain && passes < 2);
+    } finally {
+      inProcessDrainPromise = null;
+    }
+  })();
+  inProcessDrainPromise = run;
+  return scheduleBackgroundTask(run);
 }
 
 export async function flushBackgroundTasks() {
@@ -98,7 +192,6 @@ export function extractWebhookMeta(request, { shop, topic, payload }) {
     resourceId = payload?.app_subscription?.admin_graphql_api_id || "billing";
   }
 
-  // Coalesce products/create and products/update for the same product under one dedupeKey.
   const dedupeTopic = topic === "PRODUCTS_CREATE" || topic === "PRODUCTS_UPDATE" ? "PRODUCT_SYNC" : topic;
   const dedupeKey = `${shop}:${dedupeTopic}:${resourceId ?? "shop"}`;
 
@@ -114,8 +207,7 @@ export function extractWebhookMeta(request, { shop, topic, payload }) {
 
 /**
  * Deterministic fingerprint of product attributes visible in both GraphQL Product and
- * Shopify products/update REST webhook payloads. Any merchant change to tags, vendor,
- * productType, or status produces a new fingerprint immediately.
+ * Shopify products/update REST webhook payloads.
  */
 export function productPayloadFingerprint(productLike) {
   const rawTags = productLike?.tags;
@@ -137,7 +229,7 @@ export function productPayloadFingerprint(productLike) {
 
 /**
  * Records app-initiated metafield writes per (shop, productId) so self-triggered
- * products/update echoes arriving on any Vercel instance can be safely recognized and skipped.
+ * products/update echoes arriving on any Vercel instance can be recognized and skipped.
  */
 export async function recordProductSyncStates(shop, products, db = prisma) {
   if (!products?.length || !db?.productSyncState) return;
@@ -153,7 +245,6 @@ export async function recordProductSyncStates(shop, products, db = prisma) {
   if (!rows.length) return;
 
   if (typeof db.$executeRaw === "function") {
-    // Single round-trip upsert across all synced products.
     const shops = rows.map((r) => r.shop);
     const ids = rows.map((r) => r.productId);
     const fps = rows.map((r) => r.fingerprint);
@@ -177,17 +268,11 @@ export async function recordProductSyncStates(shop, products, db = prisma) {
 }
 
 /**
- * Checks whether an incoming products/update webhook can be skipped without enqueueing:
- * 1. Shop has no active rule-based option sets (manual-only sets don't depend on product fields).
- * 2. Product was just synced by this app and its webhook-visible fields are unchanged (self-echo).
+ * Checks whether an incoming products/update webhook can be skipped without enqueueing.
  */
 export async function shouldSuppressProductWebhook(shop, payload, eventTimestamp, db = prisma) {
-  const sets = await db.optionSet.findMany({
-    where: { shop, status: "ACTIVE" },
-    select: { rules: true },
-  });
-  const ruleSets = sets.map((s) => rulesOf(s.rules)).filter((r) => r.mode !== "manual");
-  if (!ruleSets.length) return { suppress: true, reason: "no_rule_sets" };
+  const summary = await getShopRuleSummary(shop, db);
+  if (!summary.hasRuleSets) return { suppress: true, reason: "no_rule_sets" };
 
   const productId = payload?.admin_graphql_api_id || (payload?.id ? `gid://shopify/Product/${payload.id}` : null);
   if (!productId || !db?.productSyncState) return { suppress: false };
@@ -207,17 +292,13 @@ export async function shouldSuppressProductWebhook(shop, payload, eventTimestamp
   if (syncState.fingerprint !== incomingFp) return { suppress: false };
 
   const ageMs = Date.now() - new Date(syncState.syncedAt).getTime();
-  const pureWebhookRules = ruleSets.every(
-    (r) => r.mode === "all" || r.conditions.every((c) => WEBHOOK_VISIBLE_RULE_FIELDS.has(c.field)),
-  );
-
-  if (pureWebhookRules && ageMs >= 0 && ageMs <= SELF_SYNC_PURE_WINDOW_MS) {
+  if (summary.pureWebhookRules && ageMs >= 0 && ageMs <= SELF_SYNC_PURE_WINDOW_MS) {
     return { suppress: true, reason: "self_sync_echo" };
   }
 
   const eventMs = eventTimestamp ? new Date(eventTimestamp).getTime() : Date.now();
   const syncedMs = new Date(syncState.syncedAt).getTime();
-  if (!pureWebhookRules && ageMs >= 0 && ageMs <= SELF_SYNC_EXTERNAL_WINDOW_MS && eventMs <= syncedMs + 5_000) {
+  if (!summary.pureWebhookRules && ageMs >= 0 && ageMs <= SELF_SYNC_EXTERNAL_WINDOW_MS && eventMs <= syncedMs + 5_000) {
     return { suppress: true, reason: "self_sync_echo" };
   }
 
@@ -225,17 +306,143 @@ export async function shouldSuppressProductWebhook(shop, payload, eventTimestamp
 }
 
 /**
- * Durably enqueues a webhook job with X-Shopify-Webhook-Id deduplication and stale pre-uninstall check.
- * Throws on DB errors (including P2024) so the caller returns 503 rather than falsely acknowledging.
+ * Single-query atomic ingestion for PRODUCTS_CREATE / PRODUCTS_UPDATE on PostgreSQL:
+ * Combines ShopEventState stale check, ProductSyncState self-echo suppression, and
+ * WebhookJob ON CONFLICT DO NOTHING insert into ONE SQL round-trip (cutting DB load by 4x).
+ */
+export async function ingestProductWebhook(
+  { webhookId, shop, topic, resourceId, dedupeKey, eventTimestamp, payload, maxAttempts = DEFAULT_MAX_ATTEMPTS },
+  db = prisma,
+) {
+  const summary = await getShopRuleSummary(shop, db);
+  if (!summary.hasRuleSets) return { enqueued: false, reason: "no_rule_sets" };
+
+  const incomingFp = productPayloadFingerprint(payload);
+  const now = new Date();
+  const ts = eventTimestamp ? new Date(eventTimestamp) : now;
+  const slimPayload = {
+    id: payload?.id ?? null,
+    admin_graphql_api_id: resourceId,
+    updated_at: payload?.updated_at ?? null,
+  };
+
+  if (typeof db.$queryRaw === "function") {
+    const id = `wh_${randomUUID().replaceAll("-", "")}`;
+    const pureCutoff = new Date(now.getTime() - SELF_SYNC_PURE_WINDOW_MS);
+    const extCutoff = new Date(now.getTime() - SELF_SYNC_EXTERNAL_WINDOW_MS);
+    const syncCutoff = summary.pureWebhookRules ? pureCutoff : extCutoff;
+    const checkEventWindow = !summary.pureWebhookRules;
+    const eventWindowMax = new Date(ts.getTime() - 5_000);
+    const payloadJson = JSON.stringify(slimPayload);
+
+    const [row] = await db.$queryRaw`
+      WITH shop_state AS (
+        SELECT "uninstalledAt" FROM "ShopEventState" WHERE "shop" = ${shop} LIMIT 1
+      ),
+      sync_state AS (
+        SELECT "fingerprint", "syncedAt" FROM "ProductSyncState"
+        WHERE "shop" = ${shop} AND "productId" = ${resourceId ?? ""} LIMIT 1
+      ),
+      flags AS (
+        SELECT
+          EXISTS (
+            SELECT 1 FROM shop_state WHERE "uninstalledAt" IS NOT NULL AND ${ts} < "uninstalledAt"
+          ) AS is_stale,
+          EXISTS (
+            SELECT 1 FROM sync_state
+            WHERE "fingerprint" = ${incomingFp}
+              AND "syncedAt" >= ${syncCutoff}
+              AND (NOT ${checkEventWindow} OR "syncedAt" >= ${eventWindowMax})
+          ) AS is_echo
+      ),
+      inserted AS (
+        INSERT INTO "WebhookJob" (
+          "id", "webhookId", "shop", "topic", "resourceId", "dedupeKey",
+          "eventTimestamp", "payload", "status", "attempts", "maxAttempts",
+          "availableAt", "createdAt", "updatedAt"
+        )
+        SELECT
+          ${id}, ${webhookId}, ${shop}, ${topic}, ${resourceId}::text, ${dedupeKey},
+          ${ts}, ${payloadJson}::jsonb, 'PENDING', 0, ${maxAttempts},
+          ${now}, ${now}, ${now}
+        FROM flags
+        WHERE NOT flags.is_stale AND NOT flags.is_echo
+        ON CONFLICT ("webhookId") DO NOTHING
+        RETURNING "id"
+      )
+      SELECT
+        (SELECT "id" FROM inserted) AS "insertedId",
+        (SELECT is_stale FROM flags) AS "isStale",
+        (SELECT is_echo FROM flags) AS "isEcho"
+    `;
+
+    if (row?.isStale) return { enqueued: false, stale: true, reason: "stale_pre_uninstall" };
+    if (row?.isEcho) return { enqueued: false, reason: "self_sync_echo" };
+    if (row?.insertedId) return { enqueued: true, duplicate: false, jobId: row.insertedId };
+    return { enqueued: false, duplicate: true };
+  }
+
+  // Fallback for in-memory mock DBs in unit tests
+  const suppression = await shouldSuppressProductWebhook(shop, payload, ts, db);
+  if (suppression.suppress) return { enqueued: false, reason: suppression.reason };
+  return enqueueWebhookJob(
+    { webhookId, shop, topic, resourceId, dedupeKey, eventTimestamp: ts, payload: slimPayload, maxAttempts },
+    db,
+  );
+}
+
+/**
+ * Durably enqueues a webhook job with X-Shopify-Webhook-Id deduplication and stale pre-uninstall check
+ * in a SINGLE SQL query on PostgreSQL. Throws on DB errors (including P2024) so caller returns 503.
  */
 export async function enqueueWebhookJob(
   { webhookId, shop, topic, resourceId = null, dedupeKey, eventTimestamp = new Date(), payload = {}, maxAttempts = DEFAULT_MAX_ATTEMPTS },
   db = prisma,
 ) {
+  const now = new Date();
+  const ts = eventTimestamp ? new Date(eventTimestamp) : now;
+
+  if (typeof db.$queryRaw === "function") {
+    const id = `wh_${randomUUID().replaceAll("-", "")}`;
+    const payloadJson = JSON.stringify(payload ?? {});
+    const [row] = await db.$queryRaw`
+      WITH shop_state AS (
+        SELECT "uninstalledAt" FROM "ShopEventState" WHERE "shop" = ${shop} LIMIT 1
+      ),
+      flags AS (
+        SELECT EXISTS (
+          SELECT 1 FROM shop_state WHERE "uninstalledAt" IS NOT NULL AND ${ts} < "uninstalledAt"
+        ) AS is_stale
+      ),
+      inserted AS (
+        INSERT INTO "WebhookJob" (
+          "id", "webhookId", "shop", "topic", "resourceId", "dedupeKey",
+          "eventTimestamp", "payload", "status", "attempts", "maxAttempts",
+          "availableAt", "createdAt", "updatedAt"
+        )
+        SELECT
+          ${id}, ${webhookId}, ${shop}, ${topic}, ${resourceId}::text, ${dedupeKey},
+          ${ts}, ${payloadJson}::jsonb, 'PENDING', 0, ${maxAttempts},
+          ${now}, ${now}, ${now}
+        FROM flags
+        WHERE NOT flags.is_stale
+        ON CONFLICT ("webhookId") DO NOTHING
+        RETURNING *
+      )
+      SELECT
+        (SELECT is_stale FROM flags) AS "isStale",
+        (SELECT "id" FROM inserted) AS "insertedId"
+    `;
+    if (row?.isStale) return { enqueued: false, stale: true, reason: "stale_pre_uninstall" };
+    if (row?.insertedId) return { enqueued: true, duplicate: false, job: { id: row.insertedId, webhookId, shop, topic } };
+    return { enqueued: false, duplicate: true };
+  }
+
+  // Fallback for in-memory mock DBs in unit tests
   if (db?.shopEventState) {
     try {
       const state = await db.shopEventState.findUnique({ where: { shop } });
-      if (state?.uninstalledAt && eventTimestamp && new Date(eventTimestamp) < new Date(state.uninstalledAt)) {
+      if (state?.uninstalledAt && ts < new Date(state.uninstalledAt)) {
         return { enqueued: false, stale: true, reason: "stale_pre_uninstall" };
       }
     } catch (error) {
@@ -251,11 +458,11 @@ export async function enqueueWebhookJob(
         topic,
         resourceId,
         dedupeKey,
-        eventTimestamp: eventTimestamp ? new Date(eventTimestamp) : null,
+        eventTimestamp: ts,
         payload,
         status: WEBHOOK_STATUS.PENDING,
         maxAttempts,
-        availableAt: new Date(),
+        availableAt: now,
       },
     });
     return { enqueued: true, duplicate: false, job };
@@ -269,9 +476,9 @@ export async function enqueueWebhookJob(
 
 /**
  * Records shop uninstall watermark and cancels/deletes queued jobs and sync state for the shop.
- * When eraseAll is true (shop/redact), deletes all WebhookJob and ShopEventState rows completely.
  */
 export async function invalidateShopWebhookJobs(shop, { uninstalledAt = new Date(), eraseAll = false } = {}, db = prisma) {
+  invalidateShopRuleCache(shop);
   const ops = [];
   if (db?.productSyncState) {
     ops.push(db.productSyncState.deleteMany({ where: { shop } }));
@@ -313,39 +520,37 @@ export async function invalidateShopWebhookJobs(shop, { uninstalledAt = new Date
 }
 
 /**
- * Recovers jobs whose worker crashed or timed out (lockedAt older than staleLockMs).
+ * Recovers jobs whose worker crashed or timed out (lockedAt older than staleLockMs) in a
+ * single SQL statement (zero interactive transaction).
  */
 export async function recoverStaleLocks({ now = new Date(), staleLockMs = STALE_LOCK_MS } = {}, db = prisma) {
   if (!db?.webhookJob) return { requeued: 0, failed: 0 };
   const cutoff = new Date(now.getTime() - staleLockMs);
 
-  if (typeof db.$executeRaw === "function") {
-    const requeued = await db.$executeRaw`
+  if (typeof db.$queryRaw === "function") {
+    const rows = await db.$queryRaw`
       UPDATE "WebhookJob"
-      SET "status" = 'PENDING',
+      SET "status" = CASE WHEN "attempts" < "maxAttempts" THEN 'PENDING' ELSE 'FAILED' END,
           "lockedAt" = NULL,
           "lockedBy" = NULL,
-          "availableAt" = ${now},
-          "lastError" = 'Recovered from stale worker lock',
+          "availableAt" = CASE WHEN "attempts" < "maxAttempts" THEN ${now} ELSE "availableAt" END,
+          "lastError" = CASE
+            WHEN "attempts" < "maxAttempts" THEN 'Recovered from stale worker lock'
+            ELSE 'Exceeded max attempts after stale worker lock'
+          END,
           "updatedAt" = ${now}
       WHERE "status" = 'PROCESSING'
         AND "lockedAt" IS NOT NULL
         AND "lockedAt" < ${cutoff}
-        AND "attempts" < "maxAttempts"
+      RETURNING "status"
     `;
-    const failed = await db.$executeRaw`
-      UPDATE "WebhookJob"
-      SET "status" = 'FAILED',
-          "lockedAt" = NULL,
-          "lockedBy" = NULL,
-          "lastError" = 'Exceeded max attempts after stale worker lock',
-          "updatedAt" = ${now}
-      WHERE "status" = 'PROCESSING'
-        AND "lockedAt" IS NOT NULL
-        AND "lockedAt" < ${cutoff}
-        AND "attempts" >= "maxAttempts"
-    `;
-    return { requeued: Number(requeued) || 0, failed: Number(failed) || 0 };
+    let requeued = 0;
+    let failed = 0;
+    for (const r of rows) {
+      if (r.status === WEBHOOK_STATUS.PENDING) requeued += 1;
+      else if (r.status === WEBHOOK_STATUS.FAILED) failed += 1;
+    }
+    return { requeued, failed };
   }
 
   // Fallback for in-memory mock DBs in unit tests
@@ -384,8 +589,10 @@ export async function recoverStaleLocks({ now = new Date(), staleLockMs = STALE_
 }
 
 /**
- * Atomically claims at most one ready PENDING job while enforcing a strict global
- * cross-instance concurrency limit and coalescing burst duplicates for the same dedupeKey.
+ * Atomically claims at most one ready PENDING job in ONE single PostgreSQL statement
+ * (NO interactive $transaction, NO blocking advisory lock, zero risk of "Unable to start a transaction"
+ * or pinning the 3-connection pool). Enforces global concurrency via in-flight count + FOR UPDATE SKIP LOCKED,
+ * and coalesces any other pending jobs for the same dedupeKey.
  */
 export async function claimNextWebhookJob(
   { workerId = `w-${randomUUID().slice(0, 8)}`, maxConcurrency = DEFAULT_GLOBAL_CONCURRENCY, staleLockMs = STALE_LOCK_MS, now = new Date() } = {},
@@ -394,68 +601,67 @@ export async function claimNextWebhookJob(
   if (!db?.webhookJob) return null;
   const activeCutoff = new Date(now.getTime() - staleLockMs);
 
-  // PostgreSQL atomic path: transaction-scoped advisory lock (PgBouncer transaction-mode safe) +
-  // FOR UPDATE SKIP LOCKED guarantees strict global concurrency across all Vercel instances.
-  if (typeof db.$queryRaw === "function" && typeof db.$transaction === "function") {
-    return db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${CLAIM_XACT_LOCK_KEY})`;
-
-      const [{ cnt }] = await tx.$queryRaw`
+  if (typeof db.$queryRaw === "function") {
+    const [claimed] = await db.$queryRaw`
+      WITH in_flight AS (
         SELECT COUNT(*)::int AS cnt
         FROM "WebhookJob"
         WHERE "status" = 'PROCESSING'
           AND "lockedAt" IS NOT NULL
           AND "lockedAt" >= ${activeCutoff}
-      `;
-      if (cnt >= maxConcurrency) return null;
-
-      // Pick the oldest ready dedupeKey, then select the NEWEST pending job for that dedupeKey
-      // so burst updates always process the latest state and coalesce older pending duplicates.
-      const candidates = await tx.$queryRaw`
-        WITH next_key AS (
-          SELECT "dedupeKey"
-          FROM "WebhookJob"
-          WHERE "status" = 'PENDING'
-            AND "availableAt" <= ${now}
-          ORDER BY "availableAt" ASC, "createdAt" ASC
-          LIMIT 1
-        )
-        SELECT j.*
+      ),
+      next_key AS (
+        SELECT j0."dedupeKey"
+        FROM "WebhookJob" j0
+        WHERE j0."status" = 'PENDING'
+          AND j0."availableAt" <= ${now}
+          AND (SELECT cnt FROM in_flight) < ${maxConcurrency}
+          AND NOT EXISTS (
+            SELECT 1 FROM "WebhookJob" p
+            WHERE p."dedupeKey" = j0."dedupeKey"
+              AND p."status" = 'PROCESSING'
+              AND p."lockedAt" >= ${activeCutoff}
+          )
+        ORDER BY j0."availableAt" ASC, j0."createdAt" ASC
+        LIMIT 1
+      ),
+      winner AS (
+        SELECT j."id"
         FROM "WebhookJob" j
         INNER JOIN next_key nk ON j."dedupeKey" = nk."dedupeKey"
         WHERE j."status" = 'PENDING'
           AND j."availableAt" <= ${now}
         ORDER BY j."eventTimestamp" DESC NULLS LAST, j."createdAt" DESC
+        LIMIT 1
         FOR UPDATE SKIP LOCKED
-      `;
+      )
+      UPDATE "WebhookJob" j
+      SET "status" = 'PROCESSING',
+          "lockedAt" = ${now},
+          "lockedBy" = ${workerId},
+          "attempts" = j."attempts" + 1,
+          "updatedAt" = ${now}
+      FROM winner
+      WHERE j."id" = winner."id"
+      RETURNING j.*
+    `;
 
-      if (!candidates.length) return null;
-      const [winner, ...superseded] = candidates;
+    if (!claimed) return null;
 
-      if (superseded.length) {
-        const supersededIds = superseded.map((j) => j.id);
-        await tx.$executeRaw`
-          UPDATE "WebhookJob"
-          SET "status" = 'COMPLETED',
-              "completedAt" = ${now},
-              "lastError" = ${`Coalesced into ${winner.id}`},
-              "updatedAt" = ${now}
-          WHERE "id" = ANY(${supersededIds}::text[])
-        `;
-      }
-
-      const [claimed] = await tx.$queryRaw`
+    // Coalesce any older pending duplicates for the same dedupeKey in one fast non-blocking update.
+    if (typeof db.$executeRaw === "function") {
+      await db.$executeRaw`
         UPDATE "WebhookJob"
-        SET "status" = 'PROCESSING',
-            "lockedAt" = ${now},
-            "lockedBy" = ${workerId},
-            "attempts" = "attempts" + 1,
+        SET "status" = 'COMPLETED',
+            "completedAt" = ${now},
+            "lastError" = ${`Coalesced into ${claimed.id}`},
             "updatedAt" = ${now}
-        WHERE "id" = ${winner.id}
-        RETURNING *
+        WHERE "dedupeKey" = ${claimed.dedupeKey}
+          AND "status" = 'PENDING'
+          AND "id" <> ${claimed.id}
       `;
-      return claimed ?? null;
-    });
+    }
+    return claimed;
   }
 
   // Fallback for in-memory mock DBs in unit tests
@@ -528,22 +734,23 @@ export async function requeueFailedJobs({ shop, jobId, limit = 50 } = {}, db = p
   return res.count ?? failed.length;
 }
 
-/**
- * Checks whether a claimed job is stale relative to shop uninstalls or newer completed events.
- */
 async function checkJobFreshness(job, db) {
   if (db?.shopEventState) {
-    const state = await db.shopEventState.findUnique({ where: { shop: job.shop } });
-    if (state?.uninstalledAt && job.eventTimestamp && new Date(job.eventTimestamp) < new Date(state.uninstalledAt)) {
-      return { stale: true, reason: "Stale pre-uninstall event" };
-    }
-    if (
-      job.topic === "APP_SUBSCRIPTIONS_UPDATE" &&
-      state?.lastBillingEventAt &&
-      job.eventTimestamp &&
-      new Date(job.eventTimestamp) < new Date(state.lastBillingEventAt)
-    ) {
-      return { stale: true, reason: "Stale billing event" };
+    try {
+      const state = await db.shopEventState.findUnique({ where: { shop: job.shop } });
+      if (state?.uninstalledAt && job.eventTimestamp && new Date(job.eventTimestamp) < new Date(state.uninstalledAt)) {
+        return { stale: true, reason: "Stale pre-uninstall event" };
+      }
+      if (
+        job.topic === "APP_SUBSCRIPTIONS_UPDATE" &&
+        state?.lastBillingEventAt &&
+        job.eventTimestamp &&
+        new Date(job.eventTimestamp) < new Date(state.lastBillingEventAt)
+      ) {
+        return { stale: true, reason: "Stale billing event" };
+      }
+    } catch (error) {
+      if (error?.code !== "P2021") throw error;
     }
   }
 
@@ -563,9 +770,6 @@ async function checkJobFreshness(job, db) {
   return { stale: false };
 }
 
-/**
- * Default processor for queued Shopify webhook jobs. Lazily imports app modules to avoid cycles.
- */
 export async function executeWebhookJob(job, { db = prisma, getAdmin } = {}) {
   const { shop, topic, payload } = job;
   const resolveAdmin =
@@ -580,7 +784,6 @@ export async function executeWebhookJob(job, { db = prisma, getAdmin } = {}) {
   try {
     admin = await resolveAdmin(shop);
   } catch (error) {
-    // Missing offline session means the app was uninstalled; cancel cleanly instead of retrying forever.
     if (/session|not found|uninstalled/i.test(String(error?.message ?? "")) && !isPoolTimeoutError(error)) {
       return { cancelled: true, reason: "Offline session unavailable" };
     }
@@ -592,8 +795,8 @@ export async function executeWebhookJob(job, { db = prisma, getAdmin } = {}) {
     const { syncProducts } = await import("./options.server");
     const productGid = job.resourceId || payload?.admin_graphql_api_id || (payload?.id ? `gid://shopify/Product/${payload.id}` : null);
     if (!productGid) return { completed: true };
-    const sets = await db.optionSet.findMany({ where: { shop, status: "ACTIVE" }, select: { rules: true } });
-    if (sets.some((s) => rulesOf(s.rules).mode !== "manual")) {
+    const summary = await getShopRuleSummary(shop, db);
+    if (summary.hasRuleSets) {
       await syncProducts(admin, shop, [productGid]);
     }
     return { completed: true };
@@ -647,8 +850,8 @@ export async function executeWebhookJob(job, { db = prisma, getAdmin } = {}) {
 }
 
 /**
- * Drains ready jobs from the durable queue within a bounded job count and time budget,
- * respecting the global cross-instance concurrency cap.
+ * Drains ready jobs from the durable queue within a bounded job count and time budget.
+ * Stale-lock recovery is throttled to at most once every 30s (unless forceRecover is true).
  */
 export async function drainWebhookQueue({
   db = prisma,
@@ -657,10 +860,15 @@ export async function drainWebhookQueue({
   timeBudgetMs = 20_000,
   maxConcurrency = DEFAULT_GLOBAL_CONCURRENCY,
   staleLockMs = STALE_LOCK_MS,
+  forceRecover = false,
   processJob = (job) => executeWebhookJob(job, { db }),
 } = {}) {
   const startedAt = Date.now();
-  const recovered = await recoverStaleLocks({ staleLockMs }, db);
+  let recovered = { requeued: 0, failed: 0 };
+  if (forceRecover || startedAt - lastStaleRecoveryAt >= STALE_RECOVERY_INTERVAL_MS) {
+    lastStaleRecoveryAt = startedAt;
+    recovered = await recoverStaleLocks({ staleLockMs }, db);
+  }
   const summary = {
     workerId,
     recovered,

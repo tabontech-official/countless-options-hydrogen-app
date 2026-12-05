@@ -1,7 +1,7 @@
 import prisma from "./db.server";
 import { forgetPlan, getEntitledProductIds, productLimit, productsWithOptions } from "./billing.server";
 import { METAFIELD_TYPES, appliesTo, hasPrices, mergeFields, rulesOf, rulesSearch } from "./options";
-import { recordProductSyncStates, WEBHOOK_STATUS } from "./webhook-queue.server";
+import { invalidateShopRuleCache, recordProductSyncStates, WEBHOOK_STATUS } from "./webhook-queue.server";
 
 export const BLOCK_HANDLE = "product_options";
 export const EMBED_HANDLE = "product_options_embed";
@@ -363,6 +363,7 @@ export async function eraseShopData(shop, { uninstalledAt = new Date(), eraseAll
     }
   }
   await prisma.$transaction(operations);
+  invalidateShopRuleCache(shop);
   forgetPlan(shop); // this server instance's memory of the old plan goes too: a reinstall starts on Free
   pricingChecked.delete(shop);
 }

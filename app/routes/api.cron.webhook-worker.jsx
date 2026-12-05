@@ -39,7 +39,7 @@ async function handleWorker(request) {
     });
   }
 
-  const result = await drainWebhookQueue({ maxJobs, timeBudgetMs: 25_000 });
+  const result = await drainWebhookQueue({ maxJobs, timeBudgetMs: 25_000, forceRecover: true });
   const pendingRemaining = prisma?.webhookJob
     ? await prisma.webhookJob.count({ where: { status: WEBHOOK_STATUS.PENDING } })
     : 0;

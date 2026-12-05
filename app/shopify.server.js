@@ -20,11 +20,20 @@ const appUrl =
 // Export appUrl for use in routes (billing return URLs, etc)
 export { appUrl };
 
+const SESSION_CACHE_TTL_MS = 30_000;
+const SESSION_CACHE_MAX_SIZE = 500;
+const SESSION_EXPIRY_SAFETY_MS = 60_000;
+
 // Shopify's default PrismaSessionStorage runs a blocking pollForTable() in its constructor with
 // a 5-second sleep interval. On serverless (Vercel), cold starts and serverless suspend cause
 // this initial check to fail or time out, permanently throwing MissingSessionStorageError for
 // all subsequent requests. In production, the Session table already exists; we bypass the
 // synthetic polling gate and let Prisma execute queries directly with its native connection pool.
+//
+// In addition, during webhook bursts (e.g. bulk product updates), Shopify calls loadSession()
+// for the same offline_<shop> session dozens of times in parallel on the same warm Vercel container.
+// A bounded 30s TTL cache + in-flight request coalescing reduces 50 concurrent Session.findUnique
+// queries to 1, while strictly bypassing cache near token expiry and evicting immediately on writes/deletes.
 class SessionStorage extends PrismaSessionStorage {
   constructor(prismaClient, options = {}) {
     super(prismaClient, {
@@ -35,6 +44,8 @@ class SessionStorage extends PrismaSessionStorage {
     // Attach catch handler to prevent any unhandled rejection crashes in Node.js
     this.ready.catch(() => {});
     this.ready = Promise.resolve(true);
+    this.sessionCache = new Map(); // id -> { row, at }
+    this.inflightLoads = new Map(); // id -> Promise<row | null>
   }
 
   // Override to bypass background database polling on serverless
@@ -48,6 +59,90 @@ class SessionStorage extends PrismaSessionStorage {
 
   async ensureReady() {
     return true;
+  }
+
+  isCacheableRow(row) {
+    if (!row) return false;
+    if (row.expires) {
+      const expiresAt = new Date(row.expires).getTime();
+      if (Number.isNaN(expiresAt) || expiresAt - Date.now() <= SESSION_EXPIRY_SAFETY_MS) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  evict(id) {
+    if (!id) return;
+    this.sessionCache.delete(id);
+    this.inflightLoads.delete(id);
+  }
+
+  evictShop(shop) {
+    if (!shop) {
+      this.sessionCache.clear();
+      this.inflightLoads.clear();
+      return;
+    }
+    for (const [id, entry] of this.sessionCache.entries()) {
+      if (entry.row?.shop === shop || id === `offline_${shop}`) {
+        this.sessionCache.delete(id);
+      }
+    }
+    this.inflightLoads.delete(`offline_${shop}`);
+  }
+
+  async loadSession(id) {
+    const cached = this.sessionCache.get(id);
+    if (cached && Date.now() - cached.at < SESSION_CACHE_TTL_MS && this.isCacheableRow(cached.row)) {
+      return this.rowToSession(cached.row);
+    }
+    if (cached) this.sessionCache.delete(id);
+
+    let loadPromise = this.inflightLoads.get(id);
+    if (!loadPromise) {
+      loadPromise = this.getSessionTable()
+        .findUnique({ where: { id } })
+        .then((row) => {
+          if (this.isCacheableRow(row)) {
+            if (this.sessionCache.size >= SESSION_CACHE_MAX_SIZE && !this.sessionCache.has(id)) {
+              const oldestKey = this.sessionCache.keys().next().value;
+              if (oldestKey !== undefined) this.sessionCache.delete(oldestKey);
+            }
+            this.sessionCache.set(id, { row, at: Date.now() });
+          }
+          return row;
+        })
+        .finally(() => {
+          if (this.inflightLoads.get(id) === loadPromise) {
+            this.inflightLoads.delete(id);
+          }
+        });
+      this.inflightLoads.set(id, loadPromise);
+    }
+
+    const row = await loadPromise;
+    if (!row) return undefined;
+    return this.rowToSession(row);
+  }
+
+  async storeSession(session) {
+    this.evict(session?.id);
+    const result = await super.storeSession(session);
+    this.evict(session?.id);
+    return result;
+  }
+
+  async deleteSession(id) {
+    this.evict(id);
+    return super.deleteSession(id);
+  }
+
+  async deleteSessions(ids) {
+    if (Array.isArray(ids)) {
+      for (const id of ids) this.evict(id);
+    }
+    return super.deleteSessions(ids);
   }
 }
 
@@ -222,6 +317,7 @@ const shopify = shopifyApp({
     // Every (re)install runs this: forget the shop's earlier check, since a reinstall is a new installation.
     afterAuth: ({ admin, session }) => {
       installChecked.delete(session.shop);
+      shopify.sessionStorage.evictShop?.(session.shop);
       return notifyInstall(admin, session.shop);
     },
   },
@@ -238,3 +334,5 @@ export const unauthenticated = shopify.unauthenticated;
 export const login = shopify.login;
 export const registerWebhooks = shopify.registerWebhooks;
 export const sessionStorage = shopify.sessionStorage;
+export const evictCachedSession = (id) => shopify.sessionStorage.evict?.(id);
+export const evictCachedSessionsForShop = (shop) => shopify.sessionStorage.evictShop?.(shop);

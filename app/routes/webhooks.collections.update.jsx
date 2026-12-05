@@ -1,12 +1,10 @@
 import { authenticate } from "../shopify.server";
-import prisma from "../db.server";
-import { rulesOf } from "../options";
 import {
-  drainWebhookQueue,
   enqueueWebhookJob,
   extractWebhookMeta,
+  getShopRuleSummary,
   logWebhookMetric,
-  scheduleBackgroundTask,
+  scheduleQueueDrain,
   webhookErrorResponse,
 } from "../webhook-queue.server";
 
@@ -30,13 +28,8 @@ export const action = async ({ request }) => {
       return new Response();
     }
 
-    const sets = await prisma.optionSet.findMany({
-      where: { shop, status: "ACTIVE" },
-      select: { rules: true },
-    });
-    const affected = sets.some((s) =>
-      rulesOf(s.rules).conditions.some((c) => c.field === "collection" && c.value === meta.resourceId),
-    );
+    const summary = await getShopRuleSummary(shop);
+    const affected = Boolean(meta.resourceId && summary.collectionIds.has(meta.resourceId));
     if (!affected) {
       logWebhookMetric({ topic, shop, webhookId, outcome: "skipped_unaffected", durationMs: Date.now() - startedAt, status: 200 });
       return new Response();
@@ -57,7 +50,7 @@ export const action = async ({ request }) => {
     });
 
     if (queued.enqueued) {
-      scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 3, timeBudgetMs: 20_000 }));
+      scheduleQueueDrain({ maxJobs: 3, timeBudgetMs: 20_000 });
     }
 
     logWebhookMetric({

@@ -29,6 +29,7 @@ import {
   validateOptionSet,
 } from "../options";
 import { canonical, ensurePricing, getProducts, getShopCurrency, ruleMatches, syncProducts } from "../options.server";
+import { invalidateShopRuleCache } from "../webhook-queue.server";
 import { plural } from "../components/OptionSetsTable";
 
 // A set that's gone (deleted, a second Delete click, Back after deleting, another tab)
@@ -103,14 +104,17 @@ export const action = async ({ request, params }) => {
   if (existing && body.intent === "delete") {
     // Hide it from the storefront first, so a failed sync never leaves orphaned options live.
     await prisma.optionSet.update({ where: { id: existing.id }, data: { status: "DRAFT" } });
+    invalidateShopRuleCache(shop);
     await syncProducts(admin, shop, reach(existing));
     await prisma.optionSet.delete({ where: { id: existing.id } });
+    invalidateShopRuleCache(shop);
     return redirect("/app/option-sets");
   }
   if (existing && body.intent === "duplicate") {
     const copy = await prisma.optionSet.create({
       data: { shop, name: `Copy of ${existing.name}`.slice(0, 100), status: "DRAFT", fields: existing.fields, rules: existing.rules },
     });
+    invalidateShopRuleCache(shop);
     return redirect(`/app/option-sets/${copy.id}`);
   }
   if (existing && body.intent === "sync") {
@@ -193,6 +197,7 @@ export const action = async ({ request, params }) => {
         data: { ...values, ...(data.rules.mode === "manual" && { products: { deleteMany: {}, create: products } }) },
       })
     : await prisma.optionSet.create({ data: { shop, ...values, products: { create: products } } });
+  invalidateShopRuleCache(shop);
 
   let skipped;
   try {

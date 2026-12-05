@@ -8,6 +8,10 @@ import {
   drainWebhookQueue,
   enqueueWebhookJob,
   extractWebhookMeta,
+  flushBackgroundTasks,
+  getShopRuleSummary,
+  ingestProductWebhook,
+  invalidateShopRuleCache,
   invalidateShopWebhookJobs,
   productPayloadFingerprint,
   recordProductSyncStates,
@@ -16,6 +20,7 @@ import {
   retryDelayMs,
   sanitizeError,
   scheduleBackgroundTask,
+  scheduleQueueDrain,
   shouldSuppressProductWebhook,
   WEBHOOK_STATUS,
   webhookErrorResponse,
@@ -316,8 +321,9 @@ test("self-generated metafield updates are suppressed while real merchant edits 
   const editCheck = await shouldSuppressProductWebhook(shop, editedPayload, new Date(), db);
   assert.deepEqual(editCheck, { suppress: false });
 
-  // Manual-only shop -> suppressed with no_rule_sets
+  // Manual-only shop -> suppressed with no_rule_sets (invalidate cache as admin save does)
   db.state.optionSets = [{ id: "set2", shop, status: "ACTIVE", rules: { mode: "manual", match: "all", conditions: [] } }];
+  invalidateShopRuleCache(shop);
   const manualCheck = await shouldSuppressProductWebhook(shop, editedPayload, new Date(), db);
   assert.deepEqual(manualCheck, { suppress: true, reason: "no_rule_sets" });
 });
@@ -480,4 +486,121 @@ test("global concurrency cap blocks over-claiming, webhookErrorResponse never re
   } finally {
     delete global[sym];
   }
+});
+
+test("scheduleQueueDrain enforces single-flight per container under 20 concurrent webhook triggers", async () => {
+  const db = createPooledMockDb({ connectionLimit: 3, poolTimeoutMs: 2000, queryLatencyMs: 2 });
+  const shop = "single-flight.myshopify.com";
+  for (let i = 1; i <= 6; i++) {
+    await enqueueWebhookJob(
+      {
+        webhookId: `wh-sf-${i}`,
+        shop,
+        topic: "PRODUCTS_UPDATE",
+        resourceId: `gid://shopify/Product/${i}`,
+        dedupeKey: `${shop}:PRODUCT_SYNC:${i}`,
+        eventTimestamp: new Date(Date.now() + i),
+        payload: { id: i },
+      },
+      db,
+    );
+  }
+
+  let activeProcessors = 0;
+  let peakProcessors = 0;
+  const processed = [];
+
+  // Fire 20 concurrent scheduleQueueDrain() calls simulating a 20-webhook burst on one Vercel instance
+  for (let i = 0; i < 20; i++) {
+    scheduleQueueDrain({
+      db,
+      maxJobs: 10,
+      maxConcurrency: 2,
+      timeBudgetMs: 10_000,
+      processJob: async (job) => {
+        activeProcessors += 1;
+        if (activeProcessors > peakProcessors) peakProcessors = activeProcessors;
+        await new Promise((r) => setTimeout(r, 15));
+        processed.push(job.resourceId);
+        activeProcessors -= 1;
+        return { completed: true };
+      },
+    });
+  }
+
+  await flushBackgroundTasks();
+  assert.equal(peakProcessors, 1, "single-flight must run at most 1 drain loop per container");
+  assert.equal(processed.length, 6, "all 6 queued jobs must be drained");
+  assert.equal(db.stats().poolTimeouts, 0, "zero P2024 pool timeouts during single-flight burst");
+});
+
+test("getShopRuleSummary coalesces concurrent cold lookups and ingestProductWebhook handles echo/edit/dedupe", async () => {
+  const db = createPooledMockDb({ connectionLimit: 3, poolTimeoutMs: 2000, queryLatencyMs: 10 });
+  const shop = "coalesce-shop.myshopify.com";
+  invalidateShopRuleCache(shop);
+
+  let optionSetQueries = 0;
+  const origFindMany = db.optionSet.findMany;
+  db.optionSet.findMany = (...args) => {
+    optionSetQueries += 1;
+    return origFindMany(...args);
+  };
+
+  db.state.optionSets = [
+    {
+      id: "set-col",
+      shop,
+      status: "ACTIVE",
+      rules: {
+        mode: "match",
+        match: "all",
+        conditions: [
+          { field: "tag", op: "is", value: "vip" },
+          { field: "collection", op: "is", value: "gid://shopify/Collection/55" },
+        ],
+      },
+    },
+  ];
+
+  // 25 concurrent cold requests must coalesce into exactly 1 optionSet.findMany DB query
+  const summaries = await Promise.all(Array.from({ length: 25 }, () => getShopRuleSummary(shop, db)));
+  assert.equal(optionSetQueries, 1, "25 concurrent rule summary lookups must coalesce into 1 DB query");
+  assert.equal(summaries[0].hasRuleSets, true);
+  assert.equal(summaries[0].collectionIds.has("gid://shopify/Collection/55"), true);
+
+  // Cache invalidation forces a fresh query
+  invalidateShopRuleCache(shop);
+  await getShopRuleSummary(shop, db);
+  assert.equal(optionSetQueries, 2);
+
+  // ingestProductWebhook enqueues a real product edit and deduplicates repeat webhookId
+  const payload = { id: 88, admin_graphql_api_id: "gid://shopify/Product/88", tags: "vip", vendor: "A", product_type: "Shirt", status: "active" };
+  const first = await ingestProductWebhook(
+    {
+      webhookId: "wh-ingest-1",
+      shop,
+      topic: "PRODUCTS_UPDATE",
+      resourceId: "gid://shopify/Product/88",
+      dedupeKey: `${shop}:PRODUCT_SYNC:gid://shopify/Product/88`,
+      eventTimestamp: new Date(),
+      payload,
+    },
+    db,
+  );
+  assert.equal(first.enqueued, true);
+
+  const dup = await ingestProductWebhook(
+    {
+      webhookId: "wh-ingest-1",
+      shop,
+      topic: "PRODUCTS_UPDATE",
+      resourceId: "gid://shopify/Product/88",
+      dedupeKey: `${shop}:PRODUCT_SYNC:gid://shopify/Product/88`,
+      eventTimestamp: new Date(),
+      payload,
+    },
+    db,
+  );
+  assert.equal(dup.enqueued, false);
+  assert.equal(dup.duplicate, true);
 });

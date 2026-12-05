@@ -3,7 +3,7 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
 import { authenticate, notifyInstall } from "../shopify.server";
 import { repairPricing } from "../options.server";
-import { drainWebhookQueue, scheduleBackgroundTask } from "../webhook-queue.server";
+import { scheduleQueueDrain } from "../webhook-queue.server";
 import styles from "../styles/app.css?url";
 
 let lastOpportunisticSweep = 0;
@@ -32,7 +32,7 @@ export const loader = async ({ request }) => {
   // Opportunistic safety-net drain (throttled to 30s per warm instance) via Vercel waitUntil.
   if (Date.now() - lastOpportunisticSweep > 30_000) {
     lastOpportunisticSweep = Date.now();
-    scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 3, timeBudgetMs: 10_000 }));
+    scheduleQueueDrain({ maxJobs: 3, timeBudgetMs: 10_000 });
   }
 
   // eslint-disable-next-line no-undef

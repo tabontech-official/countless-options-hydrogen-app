@@ -103,7 +103,7 @@ async function handleCron(request) {
   }
 
   // Safety-net webhook queue sweep so pending or stale-locked jobs never remain stuck.
-  const webhookSweep = await drainWebhookQueue({ maxJobs: 20, timeBudgetMs: 15_000 }).catch((err) => ({
+  const webhookSweep = await drainWebhookQueue({ maxJobs: 20, timeBudgetMs: 15_000, forceRecover: true }).catch((err) => ({
     error: err?.message ?? String(err),
   }));
 

@@ -1,16 +1,14 @@
 import { authenticate } from "../shopify.server";
 import {
-  drainWebhookQueue,
-  enqueueWebhookJob,
   extractWebhookMeta,
+  ingestProductWebhook,
   logWebhookMetric,
-  scheduleBackgroundTask,
-  shouldSuppressProductWebhook,
+  scheduleQueueDrain,
   webhookErrorResponse,
 } from "../webhook-queue.server";
 
 // products/create and products/update: verifies HMAC, skips manual-only shops and self-triggered
-// metafield echoes, then durably enqueues the sync job before returning 200 within Shopify's 5s SLA.
+// metafield echoes, then durably enqueues the sync job in a single SQL CTE before returning 200.
 export const action = async ({ request }) => {
   const startedAt = Date.now();
   let shop;
@@ -29,42 +27,31 @@ export const action = async ({ request }) => {
       return new Response();
     }
 
-    const suppression = await shouldSuppressProductWebhook(shop, payload, meta.eventTimestamp);
-    if (suppression.suppress) {
-      logWebhookMetric({
-        topic,
-        shop,
-        webhookId,
-        outcome: `suppressed_${suppression.reason}`,
-        durationMs: Date.now() - startedAt,
-        status: 200,
-      });
-      return new Response();
-    }
-
-    const queued = await enqueueWebhookJob({
+    const queued = await ingestProductWebhook({
       webhookId: meta.webhookId,
       shop,
       topic,
       resourceId: meta.resourceId,
       dedupeKey: meta.dedupeKey,
       eventTimestamp: meta.eventTimestamp,
-      payload: {
-        id: payload?.id ?? null,
-        admin_graphql_api_id: meta.resourceId,
-        updated_at: payload?.updated_at ?? null,
-      },
+      payload,
     });
 
     if (queued.enqueued) {
-      scheduleBackgroundTask(drainWebhookQueue({ maxJobs: 5, timeBudgetMs: 20_000 }));
+      scheduleQueueDrain({ maxJobs: 5, timeBudgetMs: 20_000 });
     }
 
     logWebhookMetric({
       topic,
       shop,
       webhookId,
-      outcome: queued.enqueued ? "queued" : queued.duplicate ? "duplicate" : queued.reason ?? "skipped",
+      outcome: queued.enqueued
+        ? "queued"
+        : queued.duplicate
+          ? "duplicate"
+          : queued.reason
+            ? `suppressed_${queued.reason}`
+            : "skipped",
       durationMs: Date.now() - startedAt,
       status: 200,
     });

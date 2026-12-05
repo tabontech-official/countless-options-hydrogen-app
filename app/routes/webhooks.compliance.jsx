@@ -1,4 +1,4 @@
-import { authenticate } from "../shopify.server";
+import { authenticate, evictCachedSessionsForShop } from "../shopify.server";
 import { eraseShopData } from "../options.server";
 import { extractWebhookMeta, logWebhookMetric, webhookErrorResponse } from "../webhook-queue.server";
 
@@ -19,6 +19,7 @@ export const action = async ({ request }) => {
 
     if (topic === "SHOP_REDACT") {
       await eraseShopData(shop, { eraseAll: true });
+      evictCachedSessionsForShop(shop);
     }
 
     logWebhookMetric({ topic, shop, webhookId, outcome: "processed", durationMs: Date.now() - startedAt, status: 200 });

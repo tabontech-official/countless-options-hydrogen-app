@@ -1,4 +1,4 @@
-import { authenticate } from "../shopify.server";
+import { authenticate, evictCachedSession } from "../shopify.server";
 import db from "../db.server";
 import { extractWebhookMeta, logWebhookMetric, webhookErrorResponse } from "../webhook-queue.server";
 
@@ -21,6 +21,7 @@ export const action = async ({ request }) => {
         where: { id: session.id },
         data: { scope: current.toString() },
       });
+      evictCachedSession(session.id);
     }
 
     logWebhookMetric({ topic, shop, webhookId, outcome: "processed", durationMs: Date.now() - startedAt, status: 200 });
